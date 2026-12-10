@@ -1,6 +1,7 @@
 module Share.Env.Types
   ( Env (..),
     serviceName,
+    getSandboxedRuntime,
   )
 where
 
@@ -13,6 +14,7 @@ import Network.URI (URI)
 import OpenTelemetry.Trace qualified as Trace
 import Share.JWT qualified as JWT
 import Share.Prelude
+import Share.UnisonRuntime (RuntimeRecycling, SandboxedRuntime, currentRuntime)
 import Share.Utils.Logging.Types qualified as Logging
 import Share.Utils.Servant.Cookies qualified as Cookies
 import Share.Utils.Tags (HasTags (..))
@@ -46,7 +48,10 @@ data Env ctx = Env
     hashJWTJWK :: JWK.JWK,
     cookieSettings :: Cookies.CookieSettings,
     sessionCookieKey :: Text,
-    sandboxedRuntime :: Runtime Symbol,
+    -- | Fetch the runtime with 'getSandboxedRuntime' each time you need it, so that an old one
+    -- isn't kept alive after it's recycled.
+    sandboxedRuntime :: SandboxedRuntime,
+    runtimeRecycling :: RuntimeRecycling,
     sentryService :: SentryService,
     -- The commit hash of the currently running version of Share
     commitHash :: Text,
@@ -68,3 +73,7 @@ instance (HasTags ctx) => HasTags (Env ctx) where
 
 serviceName :: Text
 serviceName = "share-api"
+
+-- | The runtime to use for an evaluation. See "Share.UnisonRuntime".
+getSandboxedRuntime :: (MonadReader (Env ctx) m, MonadIO m) => m (Runtime Symbol)
+getSandboxedRuntime = asks sandboxedRuntime >>= currentRuntime
