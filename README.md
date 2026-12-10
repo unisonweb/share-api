@@ -120,6 +120,8 @@ See `local.env` for example values which are used for local development.
 - `SHARE_GITHUB_CLIENTID`: The client ID for the GitHub OAuth application which will be used to authenticate users with the Share server.
 - `SHARE_GITHUB_CLIENT_SECRET`: The client secret for the GitHub OAuth application which will be used to authenticate users with the Share server.
 - (optional) `SHARE_SENTRY_DSN`: The URL of the Sentry instance to send error reports to. You may leave this unset.
+- (optional) `SHARE_RUNTIME_RECYCLE_MEMORY_MB`: The Unison runtime used to evaluate docs caches everything it loads and never frees it, so Share replaces it with a fresh one when the process's resident memory is above this many MiB. Defaults to `5120` (5 GiB); `0` turns recycling off. Recycling only works on Linux, since it reads memory usage from `/proc/self/status`.
+- (optional) `SHARE_RUNTIME_RECYCLE_INTERVAL_MINUTES`: How often to check memory usage, which is also the most often the runtime can be recycled. Defaults to `30`.
 
 ### Database initialization
 
