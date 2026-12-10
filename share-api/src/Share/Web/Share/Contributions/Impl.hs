@@ -362,7 +362,7 @@ contributionDiffTermsEndpoint (AuthN.MaybeAuthedUserID mayCallerUserId) userHand
     let cacheKeys = [IDs.toText contributionId, IDs.toText newPBSH, IDs.toText oldPBSH, Caching.causalIdCacheKey newBranchCausalId, Caching.causalIdCacheKey oldCausalId, Name.toText oldTermName, Name.toText newTermName]
     Caching.cachedResponse authZReceipt "contribution-diff-terms" cacheKeys do
       termDiff <- do
-        unisonRuntime <- asks Env.sandboxedRuntime
+        unisonRuntime <- Env.getSandboxedRuntime
         result <-
           PG.tryRunTransaction do
             CR.withCodebaseRuntime oldCodebase unisonRuntime \oldRuntime -> do
@@ -421,7 +421,7 @@ contributionDiffTypesEndpoint (AuthN.MaybeAuthedUserID mayCallerUserId) userHand
     let oldCausalId = fromMaybe oldBranchCausalId bestCommonAncestorCausalId
     let cacheKeys = [IDs.toText contributionId, IDs.toText newPBSH, IDs.toText oldPBSH, Caching.causalIdCacheKey newBranchCausalId, Caching.causalIdCacheKey oldCausalId, Name.toText oldTypeName, Name.toText newTypeName]
     Caching.cachedResponse authZReceipt "contribution-diff-types" cacheKeys do
-      unisonRuntime <- asks Env.sandboxedRuntime
+      unisonRuntime <- Env.getSandboxedRuntime
       typeDiff <-
         (either respondError pure =<<) do
           PG.tryRunTransaction do

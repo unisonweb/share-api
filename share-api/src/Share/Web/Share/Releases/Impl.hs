@@ -15,6 +15,7 @@ import Control.Monad.Trans.Maybe
 import Data.Set qualified as Set
 import Servant
 import Share.Codebase qualified as Codebase
+import Share.Codebase.CodeCache qualified as CodeCache
 import Share.Codebase.CodebaseRuntime qualified as CR
 import Share.Env.Types qualified as Env
 import Share.IDs
@@ -70,7 +71,6 @@ import Unison.Server.Share.RenderDoc (findAndRenderDoc)
 import Unison.Server.Types (DefinitionDisplayResults, NamespaceDetails (..), Suffixify (..))
 import Unison.Syntax.Name qualified as Name
 import Unison.Util.Pretty qualified as Pretty
-import qualified Share.Codebase.CodeCache as CodeCache
 
 releasesServer :: Maybe Session -> UserHandle -> ProjectSlug -> ServerT API.ProjectReleasesAPI WebApp
 releasesServer session handle projectSlug =
@@ -156,7 +156,7 @@ projectReleaseDefinitionsByNameEndpoint (AuthN.MaybeAuthedUserID callerUserId) u
   authZReceipt <- AuthZ.permissionGuard $ AuthZ.checkProjectReleaseRead callerUserId projectId
   let codebaseLoc = Codebase.codebaseLocationForProjectRelease projectOwnerUserId
   let codebase = Codebase.codebaseEnv authZReceipt codebaseLoc
-  unisonRuntime <- asks Env.sandboxedRuntime
+  unisonRuntime <- Env.getSandboxedRuntime
   Codebase.cachedCodebaseResponse authZReceipt codebaseLoc "project-release-definitions-by-name" cacheParams releaseHead $ do
     PG.runTransactionMode PG.ReadCommitted PG.ReadWrite $ do
       CR.withCodebaseRuntime codebase unisonRuntime $ \rt -> do
@@ -184,7 +184,7 @@ projectReleaseDefinitionsByHashEndpoint (AuthN.MaybeAuthedUserID callerUserId) u
   let codebaseLoc = Codebase.codebaseLocationForProjectRelease projectOwnerUserId
   let codebase = Codebase.codebaseEnv authZReceipt codebaseLoc
 
-  unisonRuntime <- asks Env.sandboxedRuntime
+  unisonRuntime <- Env.getSandboxedRuntime
   Codebase.cachedCodebaseResponse authZReceipt codebaseLoc "project-release-definitions-by-hash" cacheParams releaseHead $ do
     PG.runTransactionMode PG.ReadCommitted PG.ReadWrite $ do
       CR.withCodebaseRuntime codebase unisonRuntime $ \rt -> do
@@ -405,7 +405,7 @@ projectReleaseNamespacesByNameEndpoint (AuthN.MaybeAuthedUserID callerUserId) us
   let codebaseLoc = Codebase.codebaseLocationForProjectRelease projectOwnerUserId
   let codebase = Codebase.codebaseEnv authZReceipt codebaseLoc
 
-  unisonRuntime <- asks Env.sandboxedRuntime
+  unisonRuntime <- Env.getSandboxedRuntime
   Codebase.cachedCodebaseResponse authZReceipt codebaseLoc "project-release-namespaces-by-name" cacheParams releaseHead $ do
     PG.runTransactionModeOrRespondError PG.ReadCommitted PG.ReadWrite $ do
       CR.withCodebaseRuntime codebase unisonRuntime $ \rt -> do
@@ -448,7 +448,7 @@ getProjectReleaseReadmeEndpoint (AuthN.MaybeAuthedUserID callerUserId) userHandl
   let rootPath = mempty
   let codebaseLoc = Codebase.codebaseLocationForProjectRelease projectOwnerUserId
   let codebase = Codebase.codebaseEnv authZReceipt codebaseLoc
-  unisonRuntime <- asks Env.sandboxedRuntime
+  unisonRuntime <- Env.getSandboxedRuntime
   Codebase.cachedCodebaseResponse authZReceipt codebaseLoc "get-project-release-doc" cacheParams releaseHead $ do
     PG.runTransactionMode PG.ReadCommitted PG.ReadWrite $ do
       CR.withCodebaseRuntime codebase unisonRuntime $ \rt -> do
@@ -486,7 +486,7 @@ getProjectReleaseDocEndpoint cacheKey docNames (AuthN.MaybeAuthedUserID callerUs
   let rootPath = mempty
   let codebaseLoc = Codebase.codebaseLocationForProjectRelease projectOwnerUserId
   let codebase = Codebase.codebaseEnv authZReceipt codebaseLoc
-  unisonRuntime <- asks Env.sandboxedRuntime
+  unisonRuntime <- Env.getSandboxedRuntime
   Codebase.cachedCodebaseResponse authZReceipt codebaseLoc cacheKey cacheParams releaseHead $ do
     PG.runTransactionMode PG.ReadCommitted PG.ReadWrite $ do
       CR.withCodebaseRuntime codebase unisonRuntime $ \rt -> do

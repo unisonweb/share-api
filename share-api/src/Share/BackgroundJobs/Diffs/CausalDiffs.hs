@@ -35,23 +35,25 @@ maxPollingIntervalSeconds = 10 * 60
 worker :: Ki.Scope -> Background ()
 worker scope = do
   authZReceipt <- AuthZ.backgroundJobAuthZ
-  unisonRuntime <- asks Env.sandboxedRuntime
   newWorker scope "causal-diffs" $ forever do
     Notif.waitOnChannel Notif.CausalDiffChannel (maxPollingIntervalSeconds * 1000000)
-    processDiffs authZReceipt unisonRuntime
+    processDiffs authZReceipt
 
 -- Process diffs until we run out of them. We claim a diff in a transaction and compute the diff in the same
 -- transaction, with a row lock on the contribution id (which is skipped by other workers). There's therefore no chance
 -- that we claim a diff but fail to write the result of computing that diff back to the database.
-processDiffs :: AuthZ.AuthZReceipt -> CR.UnisonRuntime -> Background ()
-processDiffs authZReceipt unisonRuntime = do
-  processDiff authZReceipt unisonRuntime >>= \case
-    True -> processDiffs authZReceipt unisonRuntime
+processDiffs :: AuthZ.AuthZReceipt -> Background ()
+processDiffs authZReceipt = do
+  processDiff authZReceipt >>= \case
+    True -> processDiffs authZReceipt
     False -> pure ()
 
 -- | Process a diff, then return whether or not we did any work.
-processDiff :: AuthZ.AuthZReceipt -> CR.UnisonRuntime -> Background Bool
-processDiff authZReceipt unisonRuntime = Trace.withSpan "background:causal-diffs:process-diff" mempty $ do
+processDiff :: AuthZ.AuthZReceipt -> Background Bool
+processDiff authZReceipt = Trace.withSpan "background:causal-diffs:process-diff" mempty $ do
+  -- Fetch the runtime for each diff rather than once for the worker's lifetime, so that this
+  -- long-running worker doesn't keep a recycled runtime alive.
+  unisonRuntime <- Env.getSandboxedRuntime
   pendingCausalDiffVar <- liftIO $ UnliftIO.newEmptyMVar
   result <- UnliftIO.tryAny $ PG.runTransactionMode PG.RepeatableRead PG.ReadWrite do
     DQ.claimCausalDiff >>= \case
