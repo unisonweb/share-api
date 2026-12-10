@@ -66,14 +66,13 @@ startFreshRuntime = do
   alive <- newIORef ()
   -- The finalizer refers to the inner runtime, not to 'alive', so it doesn't keep itself alive.
   _ <- mkWeakIORef alive (CodebaseRuntime.terminate rt)
+  -- Reading 'alive' after each call keeps it reachable until the call finishes.
   pure
     rt
-      { CodebaseRuntime.evaluate = \codeLookup ppe profile term -> do
-          readIORef alive
-          CodebaseRuntime.evaluate rt codeLookup ppe profile term,
-        CodebaseRuntime.compileTo = \opts codeLookup ppe ref path -> do
-          readIORef alive
-          CodebaseRuntime.compileTo rt opts codeLookup ppe ref path,
+      { CodebaseRuntime.evaluate = \codeLookup ppe profile term ->
+          CodebaseRuntime.evaluate rt codeLookup ppe profile term <* readIORef alive,
+        CodebaseRuntime.compileTo = \opts codeLookup ppe ref path ->
+          CodebaseRuntime.compileTo rt opts codeLookup ppe ref path <* readIORef alive,
         -- The finalizer terminates the runtime; terminating it by hand too could pull it out
         -- from under evaluations that are still running.
         CodebaseRuntime.terminate = pure ()
