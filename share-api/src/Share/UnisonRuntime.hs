@@ -15,6 +15,7 @@ module Share.UnisonRuntime
 where
 
 import Share.Prelude
+import Unison.Codebase.Runtime qualified as CodebaseRuntime
 import Unison.Runtime (Runtime)
 import Unison.Runtime.Interface qualified as RT
 import Unison.Runtime.JIT qualified as JIT
@@ -34,16 +35,20 @@ newSandboxedRuntime = SandboxedRuntime <$> (startFreshRuntime >>= STM.newTVarIO)
 currentRuntime :: (MonadIO m) => SandboxedRuntime -> m (Runtime Symbol)
 currentRuntime (SandboxedRuntime var) = STM.readTVarIO var
 
--- | Replace the current runtime with a fresh one.
+-- | Replace the current runtime with a fresh one, and shut the old one down.
 --
 -- Evaluations already running keep using the old runtime until they finish; after that
 -- nothing references it and the GC reclaims it along with everything it cached.
--- There's nothing to shut down: with the JIT off (as on Share) a runtime has no threads
--- or native resources of its own beyond what its evaluations clean up.
+--
+-- We call the old runtime's 'terminate' right away, even though evaluations may still be
+-- using it. That's safe today, since 'terminate' does nothing (a runtime's forked threads
+-- are cleaned up by the evaluation that started them), but if it ever does real work this
+-- should wait for in-flight evaluations to finish first.
 recycleRuntime :: (MonadIO m) => SandboxedRuntime -> m ()
 recycleRuntime (SandboxedRuntime var) = liftIO do
   fresh <- startFreshRuntime
-  STM.atomically $ STM.writeTVar var fresh
+  old <- STM.atomically $ STM.swapTVar var fresh
+  CodebaseRuntime.terminate old
 
 startFreshRuntime :: IO (Runtime Symbol)
 startFreshRuntime = do
