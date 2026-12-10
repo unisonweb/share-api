@@ -14,6 +14,7 @@ module Share.UnisonRuntime
   )
 where
 
+import Data.IORef (mkWeakIORef, newIORef, readIORef)
 import Share.Prelude
 import Unison.Codebase.Runtime qualified as CodebaseRuntime
 import Unison.Runtime (Runtime)
@@ -35,27 +36,48 @@ newSandboxedRuntime = SandboxedRuntime <$> (startFreshRuntime >>= STM.newTVarIO)
 currentRuntime :: (MonadIO m) => SandboxedRuntime -> m (Runtime Symbol)
 currentRuntime (SandboxedRuntime var) = STM.readTVarIO var
 
--- | Replace the current runtime with a fresh one, and shut the old one down.
+-- | Replace the current runtime with a fresh one.
 --
--- Evaluations already running keep using the old runtime until they finish; after that
--- nothing references it and the GC reclaims it along with everything it cached.
---
--- We call the old runtime's 'terminate' right away, even though evaluations may still be
--- using it. That's safe today, since 'terminate' does nothing (a runtime's forked threads
--- are cleaned up by the evaluation that started them), but if it ever does real work this
--- should wait for in-flight evaluations to finish first.
+-- Evaluations already running keep using the old runtime until they finish. After that
+-- nothing references it, and the next GC runs its 'CodebaseRuntime.terminate' (see
+-- 'startFreshRuntime') and reclaims it along with everything it cached.
 recycleRuntime :: (MonadIO m) => SandboxedRuntime -> m ()
 recycleRuntime (SandboxedRuntime var) = liftIO do
   fresh <- startFreshRuntime
-  old <- STM.atomically $ STM.swapTVar var fresh
-  CodebaseRuntime.terminate old
+  STM.atomically $ STM.writeTVar var fresh
 
+-- | Start a runtime that terminates itself once it's garbage collected.
+--
+-- We can't call 'CodebaseRuntime.terminate' when we replace a runtime, since evaluations may
+-- still be using it, so we leave it to a finalizer. GHC may copy or rebuild an ordinary value
+-- like the 'Runtime' record, so a finalizer on that could run while it's still in use.
+-- Instead the finalizer goes on an 'IORef', which has a stable identity, and every
+-- operation of the runtime we hand out reads that 'IORef', so it stays alive for as long as
+-- anything holds the runtime.
+--
+-- Finalizers aren't prompt (the termination happens at some GC after the last use) and
+-- aren't guaranteed to run when the process exits, which is fine for what a runtime cleans up.
 startFreshRuntime :: IO (Runtime Symbol)
 startFreshRuntime = do
   -- Each runtime gets its own JIT handle, so no state is shared between generations.
   -- The JIT is off unless UNISON_JIT is set, in which case the handle is inert and cheap.
   jit <- JIT.readConfig >>= JIT.newJIT
-  RT.startRuntime jit True RT.Persistent
+  rt <- RT.startRuntime jit True RT.Persistent
+  alive <- newIORef ()
+  -- The finalizer refers to the inner runtime, not to 'alive', so it doesn't keep itself alive.
+  _ <- mkWeakIORef alive (CodebaseRuntime.terminate rt)
+  pure
+    rt
+      { CodebaseRuntime.evaluate = \codeLookup ppe profile term -> do
+          readIORef alive
+          CodebaseRuntime.evaluate rt codeLookup ppe profile term,
+        CodebaseRuntime.compileTo = \opts codeLookup ppe ref path -> do
+          readIORef alive
+          CodebaseRuntime.compileTo rt opts codeLookup ppe ref path,
+        -- The finalizer terminates the runtime; terminating it by hand too could pull it out
+        -- from under evaluations that are still running.
+        CodebaseRuntime.terminate = pure ()
+      }
 
 -- | When to recycle the runtime.
 data RecycleConfig = RecycleConfig
