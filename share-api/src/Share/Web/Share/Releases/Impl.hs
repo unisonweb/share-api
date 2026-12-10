@@ -15,6 +15,7 @@ import Control.Monad.Trans.Maybe
 import Data.Set qualified as Set
 import Servant
 import Share.Codebase qualified as Codebase
+import Share.Codebase.CodeCache qualified as CodeCache
 import Share.Codebase.CodebaseRuntime qualified as CR
 import Share.Env.Types qualified as Env
 import Share.IDs
@@ -70,7 +71,6 @@ import Unison.Server.Share.RenderDoc (findAndRenderDoc)
 import Unison.Server.Types (DefinitionDisplayResults, NamespaceDetails (..), Suffixify (..))
 import Unison.Syntax.Name qualified as Name
 import Unison.Util.Pretty qualified as Pretty
-import qualified Share.Codebase.CodeCache as CodeCache
 
 releasesServer :: Maybe Session -> UserHandle -> ProjectSlug -> ServerT API.ProjectReleasesAPI WebApp
 releasesServer session handle projectSlug =
