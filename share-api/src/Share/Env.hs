@@ -33,7 +33,7 @@ import Share.Utils.Deployment qualified as Deployment
 import Share.Utils.Logging qualified as Logging
 import Share.Utils.Servant.Cookies qualified as Cookies
 import Share.Web.Authentication (cookieSessionTTL)
-import System.Environment (getEnvironment, lookupEnv)
+import System.Environment (lookupEnv)
 import System.Exit
 import System.Log.FastLogger qualified as FL
 import System.Log.Raven qualified as Sentry
@@ -128,11 +128,10 @@ withEnv action = do
   pgConnectionPool <- Pool.acquire pgSettings
   timeCache <- FL.newTimeCache FL.simpleTimeFormat -- E.g. 05/Sep/2023:13:23:56 -0700
   sandboxedRuntime <- UnisonRuntime.newSandboxedRuntime
-  runtimeRecycling <- do
-    env <- getEnvironment
-    case UnisonRuntime.resolveRuntimeRecycling (\var -> lookup var env) of
-      Left err -> putStrLn ("Error with Unison runtime recycling settings: " <> err) >> exitWith (ExitFailure 1)
-      Right settings -> pure settings
+  runtimeRecycleConfig <- do
+    memoryThresholdMB <- fromMaybe 5120 <$> maybeEnv "SHARE_RUNTIME_RECYCLE_MEMORY_MB" (pure . maybeToEither "Expected a whole number of MiB, 0 to disable recycling" . mfilter (>= 0) . readMaybe)
+    intervalMinutes <- fromMaybe 30 <$> maybeEnv "SHARE_RUNTIME_RECYCLE_INTERVAL_MINUTES" (pure . maybeToEither "Expected a positive whole number of minutes" . mfilter (> 0) . readMaybe)
+    pure UnisonRuntime.RecycleConfig {memoryThresholdMB, intervalMinutes}
 
   proxiedHttpClient <- do
     if Deployment.onLocal

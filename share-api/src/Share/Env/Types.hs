@@ -14,7 +14,7 @@ import Network.URI (URI)
 import OpenTelemetry.Trace qualified as Trace
 import Share.JWT qualified as JWT
 import Share.Prelude
-import Share.UnisonRuntime (RuntimeRecycling, SandboxedRuntime, currentRuntime)
+import Share.UnisonRuntime (RecycleConfig, SandboxedRuntime, currentRuntime)
 import Share.Utils.Logging.Types qualified as Logging
 import Share.Utils.Servant.Cookies qualified as Cookies
 import Share.Utils.Tags (HasTags (..))
@@ -51,7 +51,7 @@ data Env ctx = Env
     -- | Fetch the runtime with 'getSandboxedRuntime' each time you need it, so that an old one
     -- isn't kept alive after it's recycled.
     sandboxedRuntime :: SandboxedRuntime,
-    runtimeRecycling :: RuntimeRecycling,
+    runtimeRecycleConfig :: RecycleConfig,
     sentryService :: SentryService,
     -- The commit hash of the currently running version of Share
     commitHash :: Text,
