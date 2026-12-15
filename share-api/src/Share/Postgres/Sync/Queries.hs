@@ -53,6 +53,7 @@ import U.Codebase.Sqlite.Queries qualified as Share
 import U.Codebase.Sqlite.TempEntity (TempEntity)
 import U.Codebase.Sqlite.TempEntityType (TempEntityType)
 import U.Codebase.Sqlite.Term.Format qualified as TermFormat
+import U.Codebase.Sqlite.TypeAlias.Format qualified as TypeAliasFormat
 import Unison.Hash32
 import Unison.Hash32 qualified as Hash32
 import Unison.Sync.Common qualified as Share
@@ -64,6 +65,7 @@ data SyncQError
   | InvalidPatchBytes
   | InvalidTermComponentBytes Decoders.DecodeError
   | InvalidDeclComponentBytes Decoders.DecodeError
+  | InvalidTypeAliasBytes Decoders.DecodeError
   | ExpectedHashNotFound Hash32
   deriving (Show)
 
@@ -73,6 +75,7 @@ instance ToServerError SyncQError where
     InvalidPatchBytes {} -> ("patch-format-invalid", err500)
     InvalidTermComponentBytes {} -> ("term-format-invalid", err500)
     InvalidDeclComponentBytes {} -> ("decl-format-invalid", err500)
+    InvalidTypeAliasBytes {} -> ("type-alias-format-invalid", err500)
     ExpectedHashNotFound h -> ("expected-hash-not-found", err500 {errBody = BL.pack $ "Expected hash not found: " <> show h})
 
 instance Logging.Loggable SyncQError where
@@ -93,7 +96,7 @@ expectEntity codebase hash = do
       Share.TC <$> DefnQ.expectShareTermComponent codebase componentHashId
     TypeEntity -> do
       componentHashId <- HashQ.expectComponentHashId (fromHash32 @ComponentHash hash)
-      Share.DC <$> DefnQ.expectShareTypeComponentsOf codebase id componentHashId
+      DefnQ.expectShareTypeEntity codebase componentHashId
     PatchEntity -> do
       patchId <- HashQ.expectPatchIdsOf codebase id (fromHash32 @PatchHash hash)
       Share.P <$> PatchQ.expectPatchEntity patchId
@@ -352,6 +355,14 @@ saveTempEntityInMain codebase hash entity = do
         doTermComponent entity syncTermComponent
       Entity.DC (DeclFormat.SyncDecl syncDecl) -> do
         doDeclComponent entity syncDecl
+      Entity.TA (TypeAliasFormat.SyncTypeAlias localIds bytes) -> do
+        alias <- case Decoders.decodeTypeAliasEntry bytes of
+          Left decodeErr -> unrecoverableError $ InternalServerError "type-alias-format-invalid" (InvalidTypeAliasBytes decodeErr)
+          Right alias -> pure alias
+        pgLocalIds <-
+          Defn.ensureTextIdsOf LocalIds.t_ localIds
+            >>= HashQ.ensureComponentHashIdsOf (LocalIds.h_ . hash32AsComponentHash_)
+        Defn.saveTypeAliasComponent codebase componentHash pgLocalIds alias
       Entity.N BranchFormat.SyncDiff {} ->
         unrecoverableError $ InternalServerError "namespace-diffs-not-supported" Unimplemented
       Entity.N (BranchFormat.SyncFull localIds bytes) -> doNamespace entity localIds bytes
@@ -372,7 +383,7 @@ saveTempEntityInMain codebase hash entity = do
       componentWithIds <-
         ( Defn.ensureTextIdsOf (traversed . _1 . LocalIds.t_) elementsWithDecodedType
             >>= HashQ.ensureComponentHashIdsOf (traversed . _1 . LocalIds.h_ . hash32AsComponentHash_)
-          )
+        )
           <&> Vector.toList
       Defn.saveEncodedTermComponent codebase componentHash (Just entity) componentWithIds
     doDeclComponent ::
@@ -386,7 +397,7 @@ saveTempEntityInMain codebase hash entity = do
       componentWithIds <-
         ( Defn.ensureTextIdsOf (traversed . _1 . LocalIds.t_) declComponentElements
             >>= HashQ.ensureComponentHashIdsOf (traversed . _1 . LocalIds.h_ . hash32AsComponentHash_)
-          )
+        )
           <&> Vector.toList
       Defn.saveTypeComponent codebase componentHash (Just entity) componentWithIds
 

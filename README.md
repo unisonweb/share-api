@@ -179,6 +179,10 @@ This allows us to easily see changes in JSON output as we make changes.
 
 The transcript runner isn't perfectly deterministic yet, but is close enough to be useful.
 
+### Type alias storage tests
+
+`./scripts/test-type-aliases.sh` checks alias upload/download, ownership, dependency staging, rendering, and sync-v2 serialization against PostgreSQL. Set `SHARE_POSTGRES` and `SHARE_REDIS` to disposable local services, with every migration in `sql/*.sql` applied in filename order. The test rolls back its fixtures on both success and failure; the script does not reset the database. CI runs this suite with isolated services.
+
 ### Running Transcripts
 
 Transcript tests are a series of scripts which interact with Share via its APIs and ucm integrations to produce output files which

@@ -66,7 +66,7 @@ instance Hasql.DecodeValue Hash32 where
       -- We can trust that encoded values are valid,
       -- and skipping validation is a significant performance improvement
       <&> Hash32.unsafeFromBase32Hex
-      . Base32Hex.UnsafeFromText
+        . Base32Hex.UnsafeFromText
 
 instance FromHttpApiData Hash where
   parseUrlPiece txt =
@@ -210,6 +210,7 @@ instance Hasql.EncodeValue TempEntityType where
     Encoders.enum \case
       TermComponentType -> "term_component"
       DeclComponentType -> "decl_component"
+      TypeAliasComponentType -> "type_alias_component"
       NamespaceType -> "namespace"
       PatchType -> "patch"
       CausalType -> "causal"
@@ -220,6 +221,7 @@ instance Hasql.DecodeValue TempEntityType where
       \case
         "term_component" -> Just TermComponentType
         "decl_component" -> Just DeclComponentType
+        "type_alias_component" -> Just TypeAliasComponentType
         "namespace" -> Just NamespaceType
         "patch" -> Just PatchType
         "causal" -> Just CausalType

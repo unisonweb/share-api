@@ -9,6 +9,7 @@ module Share.Codebase.CodeCache
     expectTermsAndTypesByRefIdsOf,
     getTypeDeclsByRefIdsOf,
     expectTypeDeclsByRefIdsOf,
+    expectTypeDefinitionsByRefIdsOf,
     getTypeDeclsByRefsOf,
     cacheTermAndTypes,
     cacheDecls,
@@ -35,6 +36,7 @@ import Unison.DataDeclaration qualified as DD
 import Unison.DataDeclaration qualified as V1
 import Unison.DataDeclaration.ConstructorId qualified as V1Decl
 import Unison.Hash (Hash)
+import Unison.Merge.TypeDefinition qualified as TD
 import Unison.Parser.Ann
 import Unison.Reference (TermReferenceId, TypeReferenceId)
 import Unison.Reference qualified as Reference
@@ -191,6 +193,18 @@ expectTypeDeclsByRefIdsOf codeCache trav =
     for (zip refs decls) \case
       (_, Just decl) -> pure decl
       (ref, Nothing) -> PG.unrecoverableError (Codebase.MissingDecl ref)
+
+expectTypeDefinitionsByRefIdsOf :: (QueryM m) => CodeCache scope -> Traversal s t TypeReferenceId (TD.TypeDefinition Symbol Ann) -> s -> m t
+expectTypeDefinitionsByRefIdsOf codeCache@CodeCache {codeCacheCodebaseEnv} trav s =
+  s
+    & asListOfDeduped trav %%~ \refs -> do
+      decls <- getTypeDeclsByRefIdsOf codeCache traversed refs
+      let missing = zipWith (\ref -> maybe (Left ref) (Right . TD.Declaration)) refs decls
+      loaded <- Codebase.loadV1TypeAliasesByRefIdsOf codeCacheCodebaseEnv (traversed . _Left) missing
+      for (zip refs loaded) \case
+        (_, Right decl) -> pure decl
+        (_, Left (Just alias)) -> pure (TD.Alias alias)
+        (ref, Left Nothing) -> PG.unrecoverableError (Codebase.MissingDecl ref)
 
 findBuiltinDecl :: Reference.Id -> Maybe (V1.Decl Symbol Ann)
 findBuiltinDecl refId = do

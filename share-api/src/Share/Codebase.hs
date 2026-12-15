@@ -26,6 +26,8 @@ module Share.Codebase
     loadTypesOfConstructorsOf,
     loadTypesOfReferentsOf,
     loadV1TypeDeclarationsByRefIdsOf,
+    loadV1TypeAliasesByRefIdsOf,
+    loadV1TypeDefinitionsByRefIdsOf,
     expectTypeDeclarationsByRefIdsOf,
     loadDeclKindsOf,
     expectDeclKindsOf,
@@ -111,6 +113,7 @@ import Unison.ConstructorType qualified as CT
 import Unison.DataDeclaration qualified as DD
 import Unison.DataDeclaration qualified as V1
 import Unison.Hash (Hash)
+import Unison.Merge.TypeDefinition qualified as TD
 import Unison.OrBuiltin (OrBuiltin (..))
 import Unison.Parser.Ann
 import Unison.Parser.Ann qualified as Ann
@@ -124,6 +127,7 @@ import Unison.ShortHash qualified as ShortHash
 import Unison.Symbol (Symbol)
 import Unison.Term qualified as V1
 import Unison.Type qualified as V1
+import Unison.TypeAlias qualified as TypeAlias
 
 data CodebaseError
   = MissingTypeForTerm Reference.Reference
@@ -314,6 +318,21 @@ loadV1TypeDeclarationsByRefIdsOf codebase trav s =
           zip refIds decls <&> \case
             (_, Nothing) -> Nothing
             ((Reference.Id h _), Just decl) -> Just (Cv.decl2to1 h decl)
+
+loadV1TypeAliasesByRefIdsOf :: (QueryM m) => CodebaseEnv -> Traversal s t Reference.Id (Maybe (TypeAlias.TypeAlias Symbol Ann)) -> s -> m t
+loadV1TypeAliasesByRefIdsOf codebase trav s =
+  s
+    & asListOf trav %%~ \refs ->
+      fmap (fmap Cv.typeAlias2to1) <$> DefnQ.loadTypeAliasesByRefIdsOf codebase traversed refs
+
+loadV1TypeDefinitionsByRefIdsOf :: (QueryM m) => CodebaseEnv -> Traversal s t Reference.Id (Maybe (TD.TypeDefinition Symbol Ann)) -> s -> m t
+loadV1TypeDefinitionsByRefIdsOf codebase trav s =
+  s
+    & asListOf trav %%~ \refs -> do
+      decls <- loadV1TypeDeclarationsByRefIdsOf codebase traversed refs
+      let missing = zipWith (\ref -> maybe (Left ref) (Right . TD.Declaration)) refs decls
+      loaded <- loadV1TypeAliasesByRefIdsOf codebase (traversed . _Left) missing
+      pure (loaded <&> either (fmap TD.Alias) Just)
 
 expectTypeDeclarationsByRefIdsOf :: (QueryM m) => CodebaseEnv -> Traversal s t Reference.Id (V1.Decl Symbol Ann) -> s -> m t
 expectTypeDeclarationsByRefIdsOf codebase trav s = do

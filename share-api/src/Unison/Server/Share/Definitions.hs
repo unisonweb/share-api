@@ -46,11 +46,11 @@ import Unison.Codebase.Path qualified as Path
 import Unison.Codebase.SqliteCodebase.Conversions qualified as CV
 import Unison.ConstructorReference (ConstructorReference, GConstructorReference (..))
 import Unison.ConstructorReference qualified as ConstructorReference
-import Unison.DataDeclaration qualified as DD
 import Unison.DataDeclaration.Dependencies qualified as DD
 import Unison.HashQualified qualified as HQ
 import Unison.HashQualifiedPrime qualified as HQ'
 import Unison.LabeledDependency qualified as LD
+import Unison.Merge.TypeDefinition qualified as TD
 import Unison.Name (Name)
 import Unison.Parser.Ann (Ann)
 import Unison.PrettyPrintEnv qualified as PPE
@@ -68,13 +68,14 @@ import Unison.Server.QueryResult (QueryResult (..))
 import Unison.Server.SearchResult qualified as SR
 import Unison.Server.Share.DefinitionSummary qualified as Summary
 import Unison.Server.Share.Docs qualified as Docs
-import Unison.Server.Types hiding (DefinitionSearchResult(..), TermOrTypeSummary(..))
+import Unison.Server.Types hiding (DefinitionSearchResult (..), TermOrTypeSummary (..))
 import Unison.Symbol (Symbol)
 import Unison.Syntax.HashQualified qualified as HQ (toText)
 import Unison.Term (Term)
 import Unison.Term qualified as Term
 import Unison.Type (Type)
 import Unison.Type qualified as Type
+import Unison.TypeAlias qualified as TypeAlias
 import Unison.Util.List qualified as List
 import Unison.Util.Map qualified as Map
 import Unison.Util.Pretty (Width)
@@ -127,11 +128,12 @@ definitionDependencies codebase name nameSearch = do
             _ -> Nothing
   let refList = Set.toList refs
   refList
-    & Codebase.loadV1TypeDeclarationsByRefIdsOf codebase (traversed . _Right)
+    & Codebase.loadV1TypeDefinitionsByRefIdsOf codebase (traversed . _Right)
     >>= Codebase.loadV1TermAndTypeByRefIdsOf codebase (traversed . _Left)
     <&> foldMap \case
       Right Nothing -> mempty
-      Right (Just decl) -> DD.labeledDeclTypeDependencies decl
+      Right (Just (TD.Declaration decl)) -> DD.labeledDeclTypeDependencies decl
+      Right (Just (TD.Alias alias)) -> Type.labeledDependencies (TypeAlias.body alias)
       Left Nothing -> mempty
       Left (Just (term, _)) -> Term.labeledDependencies term
     <&> \results -> Set.difference results definitions -- Don't include any of the definitions we're getting the dependencies of. Sometimes type constructors contain self-references.
@@ -510,7 +512,7 @@ termDisplayObjectLabeledDependencies termRef displayObject = do
     & bifoldMap (Type.labeledDependencies) (Term.labeledDependencies)
     & Set.insert (LD.TermReference termRef)
 
-typeDisplayObjectsByNamesOf :: (QueryM m) => CodeCache scope -> NamesPerspective m -> Traversal s t Name (Maybe (TypeReference, DisplayObject () (DD.Decl Symbol Ann))) -> s -> m t
+typeDisplayObjectsByNamesOf :: (QueryM m) => CodeCache scope -> NamesPerspective m -> Traversal s t Name (Maybe (TypeReference, DisplayObject () (TD.TypeDefinition Symbol Ann))) -> s -> m t
 typeDisplayObjectsByNamesOf codeCache namesPerspective trav s = do
   s
     & asListOf trav %%~ \names -> do
@@ -573,7 +575,7 @@ mkTypeDefinitions ::
   Width ->
   CodebaseRuntime sym IO ->
   Bool ->
-  [(Name, TypeReference, DisplayObject () (DD.Decl Symbol Ann))] ->
+  [(Name, TypeReference, DisplayObject () (TD.TypeDefinition Symbol Ann))] ->
   m [TypeDefinition]
 mkTypeDefinitions codebase ppedBuilder namesPerspective width rt includeDocs displayInfos = do
   let (names, refs, displayObjects) = unzip3 displayInfos
@@ -589,10 +591,10 @@ mkTypeDefinitions codebase ppedBuilder namesPerspective width rt includeDocs dis
   let syntaxDOs = snd <$> Backend.typesToSyntaxOf (Suffixify False) width pped traversed (zip refs displayObjects)
   Backend.mkTypeDefinitionsOf pped width traversed (zip4 (Just <$> names) refs allRenderedDocs syntaxDOs)
 
-typeDisplayObjectLabeledDependencies :: TypeReference -> DisplayObject () (DD.Decl Symbol Ann) -> Set LD.LabeledDependency
+typeDisplayObjectLabeledDependencies :: TypeReference -> DisplayObject () (TD.TypeDefinition Symbol Ann) -> Set LD.LabeledDependency
 typeDisplayObjectLabeledDependencies typeRef displayObject = do
   displayObject
-    & foldMap (DD.labeledDeclDependenciesIncludingSelfAndFieldAccessors typeRef)
+    & foldMap (TD.labeledDependencies typeRef)
 
 hqNameQuery ::
   (QueryM m) =>
@@ -636,8 +638,8 @@ hqNameQuery NameSearch {typeSearch, termSearch} hqs = do
       -- Handle query misses correctly
       missingRefs =
         [ HQ.HashOnly x
-          | x <- hashes,
-            isNothing (lookup x termRefs) && isNothing (lookup x typeRefs)
+        | x <- hashes,
+          isNothing (lookup x termRefs) && isNothing (lookup x typeRefs)
         ]
       -- Gather the results
       results =

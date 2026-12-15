@@ -60,6 +60,23 @@ jobs:
   build-exes:
     name: Build executables
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:15.4
+        env:
+          POSTGRES_PASSWORD: local-alias-test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 3s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:6.2.6
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 3s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,6 +100,17 @@ jobs:
             --local-bin-path ${{env.share_local_bin}} \
             --copy-bins \
             ${{ (env.is_published_build && '--ghc-options -O2') || '--fast' }}
+
+      - name: Test type alias storage and sync
+        env:
+          SHARE_POSTGRES: postgresql://postgres:local-alias-test@localhost:5432/postgres
+          SHARE_REDIS: redis://localhost:6379
+        run: |
+          set -euo pipefail
+          for migration in sql/*.sql; do
+            psql "$SHARE_POSTGRES" -X -v ON_ERROR_STOP=1 -f "$migration"
+          done
+          ./scripts/test-type-aliases.sh
 
       - name: Save exes for share-api docker build
         uses: actions/upload-artifact@v4
