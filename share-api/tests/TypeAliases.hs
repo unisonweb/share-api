@@ -33,10 +33,13 @@ import Share.IDs (UserId)
 import Share.NamespaceDiffs qualified as Diffs
 import Share.Postgres qualified as PG
 import Share.Postgres.Causal.Queries qualified as Causal
+import Share.Postgres.Cursors qualified as Cursor
 import Share.Postgres.NameLookups.Queries qualified as Lookups
 import Share.Postgres.NamesPerspective.Ops qualified as NPOps
 import Share.Postgres.Sync.Queries qualified as Sync
 import Share.Utils.Postgres (RawLazyBytes (..))
+import Share.Web.UCM.Sync.Impl qualified as Download
+import Share.Web.UCM.SyncV2.Queries qualified as Streaming
 import System.Environment (lookupEnv)
 import U.Codebase.Branch qualified as Branch
 import U.Codebase.Decl qualified as Decl
@@ -213,6 +216,13 @@ checkAliases file checked = do
   check "implicit signature rendered incorrectly" (foldMap segment signature == "Boolean => Nat -> Nat")
   explicitRef <- upload codebase owner explicit
   implicitRef <- upload other stranger implicit
+  check "missing feature header enabled implicit arrows" (not (Download.supportsImplicitArrows Nothing))
+  check "feature name matched a substring" (not (Download.supportsImplicitArrows (Just "no-implicit-arrows")))
+  check "feature list ignored implicit arrows" (Download.supportsImplicitArrows (Just "other, implicit-arrows , future"))
+  blocked <- Sync.firstImplicitComponent other [hashOf implicitRef]
+  check "legacy client could download an implicit term" (blocked == Just (hashOf implicitRef, True))
+  allowed <- Sync.firstImplicitComponent codebase [hashOf explicitRef, hashOf implicitRef]
+  check "explicit term blocked by a different owner's implicit term" (isNothing allowed)
   check "explicit and implicit arrows hash identically" (explicitRef /= implicitRef)
   hidden <- Codebase.loadV1TermAndTypeByRefIdsOf codebase id implicitRef
   check "implicit definition leaked across owners" (isNothing hidden)
@@ -297,7 +307,21 @@ checkAliases file checked = do
       nestedCallback = UF.typeAliasesId' checked Map.! Var.named "AliasCallback"
       (callbackId, callbackEntity) = wireFunction (Type.ref External (Reference.fromId (fst nestedCallback)))
   forM_ [callback, nestedCallback] $ \(rid, a) -> uploadOne rid (wireAlias a)
+  blockedAlias <- Sync.firstImplicitComponent other [hashOf (fst nestedCallback), hashOf (fst callback)]
+  check "implicit arrow in alias body escaped detection" (blockedAlias == Just (hashOf (fst callback), False))
+  allowedAlias <- Sync.firstImplicitComponent other [hashOf (fst nestedCallback)]
+  check "indirect reference incorrectly flagged as an implicit encoding" (isNothing allowedAlias)
   uploadOne callbackId callbackEntity
+  -- Neither visible definition contains the tag. The only unsupported
+  -- encoding is in the transitive dependency of AliasCallback.
+  (root, _) <- namespaceFor other callbackId (fst nestedCallback) mempty mempty
+  (causal, _) <- Causal.saveCausal other Nothing Nothing root mempty
+  cursor <- Streaming.allSerializedDependenciesOfCausalCursor other causal mempty False
+  first <- Cursor.fetchN cursor 1
+  check "stream would emit data before the unsupported dependency" $
+    case maybe [] toList first of
+      [(_, hash, Just False)] -> hash == hashOf (fst callback)
+      _ -> False
   uploadOne classId classEntity
   _ <- uploadBinding "Counter.value"
   dictionaryRef <- uploadBinding "counter"

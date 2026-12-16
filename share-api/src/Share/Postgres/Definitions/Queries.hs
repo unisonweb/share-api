@@ -96,6 +96,7 @@ import U.Codebase.Term qualified as V2
 import U.Codebase.Type qualified as V2.Type
 import U.Codebase.Type qualified as V2Type
 import U.Codebase.TypeAlias qualified as TypeAlias
+import U.Core.ABT qualified as ABT
 import U.Util.Serialization (putBytes)
 import Unison.Builtin.Decls qualified as Decls
 import Unison.ConstructorReference qualified as V1Referent
@@ -986,7 +987,13 @@ saveEncodedTermComponent codebase@(CodebaseEnv {codebaseOwner}) componentHash ma
         Nothing -> do
           SyncCommon.entityToTempEntity id . Share.TC <$> expectShareTermComponent codebase chId
       let serializedEntity = SyncV2.serialiseCBORBytes componentEntity
-      saveSerializedComponent codebase chId serializedEntity
+      implicit <- for elements \(_, TermComponentElementBytes bytes, typ) ->
+        if hasImplicitArrow typ
+          then pure True
+          else case Serialization.decodeTermAndType bytes of
+            Left err -> unrecoverableError $ InternalServerError "term-format-invalid" err
+            Right (term, _) -> pure (hasImplicitAnnotation term)
+      saveSerializedComponent codebase chId (if or implicit then Just True else Nothing) serializedEntity
 
     saveSharedTermAndLocalMappings :: ComponentHashId -> m (NE.NonEmpty TermId)
     saveSharedTermAndLocalMappings componentHashId = do
@@ -1113,7 +1120,7 @@ saveTypeAliasComponent codebase@CodebaseEnv {codebaseOwner} componentHash localI
       VALUES (#{codebaseOwner}, #{typeId}, #{bytesId})
   |]
   entity <- SyncCommon.entityToTempEntity id <$> expectShareTypeEntity codebase componentHashId
-  saveSerializedComponent codebase componentHashId (SyncV2.serialiseCBORBytes entity)
+  saveSerializedComponent codebase componentHashId (if hasImplicitArrow normalized.body then Just False else Nothing) (SyncV2.serialiseCBORBytes entity)
 
 -- Local tables are shared by hash, while body bytes belong to each owner.
 -- Canonicalize both before storing so equivalent uploads with reordered or
@@ -1178,7 +1185,8 @@ saveTypeComponent (codebase@CodebaseEnv {codebaseOwner}) componentHash maySerial
         Nothing -> do
           SyncCommon.entityToTempEntity id . Share.DC <$> expectShareTypeComponentsOf codebase id chId
       let serializedEntity = SyncV2.serialiseCBORBytes componentEntity
-      saveSerializedComponent codebase chId serializedEntity
+      let implicit = any (any hasImplicitArrow . Decl.constructorTypes . snd) elements
+      saveSerializedComponent codebase chId (if implicit then Just False else Nothing) serializedEntity
 
     saveConstructors :: [(TypeId, (PgLocalIds, DeclFormat.Decl Symbol))] -> m ()
     saveConstructors typeElements = do
@@ -1426,9 +1434,26 @@ typeTagsByReferencesOf trav s = do
       DefnTypes.Ability -> Tags.Ability
       DefnTypes.Data -> Tags.Data
 
-saveSerializedComponent :: (QueryM m) => CodebaseEnv -> ComponentHashId -> CBORBytes TempEntity -> m ()
-saveSerializedComponent (CodebaseEnv {codebaseOwner}) chId (CBORBytes bytes) = do
+hasImplicitArrow :: V2Type.TypeR r v -> Bool
+hasImplicitArrow typ = case ABT.out typ of
+  ABT.Tm V2Type.ImplicitArrow {} -> True
+  node -> any hasImplicitArrow node
+
+hasImplicitAnnotation :: TermFormat.Term -> Bool
+hasImplicitAnnotation term = case ABT.out term of
+  ABT.Tm (V2.Ann body typ) -> hasImplicitArrow typ || hasImplicitAnnotation body
+  node -> any hasImplicitAnnotation node
+
+-- Nothing for a legacy component, otherwise distinguish term and type bytes.
+saveSerializedComponent :: (QueryM m) => CodebaseEnv -> ComponentHashId -> Maybe Bool -> CBORBytes TempEntity -> m ()
+saveSerializedComponent (CodebaseEnv {codebaseOwner}) chId requiresImplicit (CBORBytes bytes) = do
   bytesId <- ensureBytesIdsOf id (BL.toStrict bytes)
+  for_ requiresImplicit \isTerm ->
+    execute_
+      [sql|
+    INSERT INTO implicit_arrow_components(bytes_id, is_term)
+    VALUES (#{bytesId}, #{isTerm}) ON CONFLICT DO NOTHING
+  |]
   execute_
     [sql|
       INSERT INTO serialized_components (user_id, component_hash_id, bytes_id)

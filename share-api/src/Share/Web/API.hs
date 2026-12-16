@@ -27,6 +27,9 @@ type OrgsAPI = ("orgs" :> Orgs.API)
 
 type UsersAPI = ("users" :> Users.API)
 
+-- Optional so pre-negotiation clients keep working for legacy projects.
+type SyncFeatures = Header "Unison-Sync-Features" Text
+
 type API =
   OAuth.ServiceProviderAPI
     :<|> OAuth.IdentityProviderAPI
@@ -52,11 +55,11 @@ type API =
     :<|> ("local" :> Local.API)
     :<|> ("health" :> HealthEndpoint)
     -- This path is deprecated, but is still in use by existing clients.
-    :<|> ("sync" :> MaybeAuthenticatedSession :> Unison.Sync.API)
-    :<|> ("ucm" :> "v1" :> "sync" :> MaybeAuthenticatedSession :> Unison.Sync.API)
+    :<|> ("sync" :> SyncFeatures :> MaybeAuthenticatedSession :> Unison.Sync.API)
+    :<|> ("ucm" :> "v1" :> "sync" :> SyncFeatures :> MaybeAuthenticatedSession :> Unison.Sync.API)
     :<|> ("ucm" :> "v1" :> "history-comments" :> MaybeAuthenticatedUserId :> Unison.HistoryComments.API)
     :<|> ("ucm" :> "v1" :> "projects" :> MaybeAuthenticatedSession :> UCMProjects.ProjectsAPI)
-    :<|> ("ucm" :> "v2" :> "sync" :> MaybeAuthenticatedUserId :> SyncV2.API)
+    :<|> ("ucm" :> "v2" :> "sync" :> SyncFeatures :> MaybeAuthenticatedUserId :> SyncV2.API)
     :<|> ("admin" :> Admin.API)
     :<|> ("webhooks" :> Webhooks.API)
 

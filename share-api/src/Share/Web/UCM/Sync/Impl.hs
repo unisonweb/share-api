@@ -10,6 +10,8 @@ module Share.Web.UCM.Sync.Impl
     insertEntitiesToCodebase,
     ensureCausalIsFlushed,
     repoInfoKind,
+    supportsImplicitArrows,
+    unsupportedComponent,
   )
 where
 
@@ -22,6 +24,7 @@ import Data.Map.NonEmpty qualified as NEMap
 import Data.Set qualified as Set
 import Data.Set.NonEmpty (NESet)
 import Data.Set.NonEmpty qualified as NESet
+import Data.Text qualified as Text
 import Servant
 import Share.App
 import Share.Codebase qualified as Codebase
@@ -103,14 +106,21 @@ repoInfoKind (RepoInfo repoInfo) =
 
 -- swimlanes: https://swimlanes.io/u/cWc0DbQq9
 
-server :: Maybe Session -> ServerT Sync.API WebApp
-server (Just Session {sessionUserId}) =
+supportsImplicitArrows :: Maybe Text -> Bool
+supportsImplicitArrows = maybe False (elem "implicit-arrows" . map Text.strip . Text.splitOn ",")
+
+-- Use the original type-component error tag, understood even before aliases.
+unsupportedComponent :: Hash32 -> Bool -> Share.EntityValidationError
+unsupportedComponent hash isTerm = Share.UnsupportedEntityType hash (if isTerm then Share.TermComponentType else Share.DeclComponentType)
+
+server :: Maybe Text -> Maybe Session -> ServerT Sync.API WebApp
+server features (Just Session {sessionUserId}) =
   getCausalHashByPathEndpoint (Just sessionUserId)
-    :<|> downloadEntitiesEndpoint (Just sessionUserId)
+    :<|> downloadEntitiesEndpoint features (Just sessionUserId)
     :<|> uploadEntitiesEndpoint sessionUserId
-server _ =
+server features _ =
   getCausalHashByPathEndpoint Nothing
-    :<|> downloadEntitiesEndpoint Nothing
+    :<|> downloadEntitiesEndpoint features Nothing
     :<|> err
   where
     err :: a -> WebApp b
@@ -140,8 +150,8 @@ getCausalHashByPathEndpoint callerUserId (GetCausalHashByPathRequest sharePath) 
         hashJwt <- lift $ HashJWT.signHashForUser callerUserId (causalHashToHash32 (Causal.causalHash causalAtPath))
         pure (GetCausalHashByPathSuccess $ Just hashJwt)
 
-downloadEntitiesEndpoint :: Maybe UserId -> DownloadEntitiesRequest -> WebApp DownloadEntitiesResponse
-downloadEntitiesEndpoint mayUserId DownloadEntitiesRequest {repoInfo, hashes = hashJWTs} =
+downloadEntitiesEndpoint :: Maybe Text -> Maybe UserId -> DownloadEntitiesRequest -> WebApp DownloadEntitiesResponse
+downloadEntitiesEndpoint features mayUserId DownloadEntitiesRequest {repoInfo, hashes = hashJWTs} =
   either id id <$> runExceptT do
     addRequestTag "repo-info" (unRepoInfo repoInfo)
     codebase <-
@@ -172,6 +182,10 @@ downloadEntitiesEndpoint mayUserId DownloadEntitiesRequest {repoInfo, hashes = h
     Env.Env {maxParallelismPerDownloadRequest} <- ask
     entities <- fmap NEMap.fromList . lift $ do
       UnliftIO.pooledForConcurrentlyN maxParallelismPerDownloadRequest (NESet.toList hashJWTs) (verifyAndFetchEntity codebase)
+    unless (supportsImplicitArrows features) do
+      unsupported <- lift $ PG.runTransaction $ SyncQ.firstImplicitComponent codebase (map fst (NEL.toList (NEMap.toList entities)))
+      for_ unsupported \(hash, isTerm) ->
+        throwError (DownloadEntitiesFailure (DownloadEntitiesEntityValidationFailure (unsupportedComponent hash isTerm)))
     -- Signing is sufficiently slow to sign in parallel
     signedEntities <-
       entities
