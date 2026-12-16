@@ -164,7 +164,7 @@ definitionsByNameEndpoint (AuthN.MaybeAuthedUserID callerUserId) userHandle name
   authZReceipt <- AuthZ.permissionGuard $ AuthZ.checkReadUserCodebase callerUserId codebaseOwner authPath
   let query = name
   let codebase = Codebase.codebaseEnv authZReceipt codebaseLoc
-  unisonRuntime <- asks Env.sandboxedRuntime
+  unisonRuntime <- Env.getSandboxedRuntime
   (rootCausalId, _rootCausalHash) <- PG.runTransactionMode PG.ReadCommitted PG.Read $ Codebase.expectLooseCodeRoot codebase
   Codebase.cachedCodebaseResponse authZReceipt codebaseLoc "definitions-by-name" cacheParams rootCausalId $ do
     PG.runTransactionMode PG.ReadCommitted PG.ReadWrite $ do
@@ -195,7 +195,7 @@ definitionsByHashEndpoint (AuthN.MaybeAuthedUserID callerUserId) userHandle refe
   let query = HQ.HashOnly shortHash
   authZReceipt <- AuthZ.permissionGuard $ AuthZ.checkReadUserCodebase callerUserId codebaseOwner authPath
   let codebase = Codebase.codebaseEnv authZReceipt codebaseLoc
-  unisonRuntime <- asks Env.sandboxedRuntime
+  unisonRuntime <- Env.getSandboxedRuntime
   (rootCausalId, _rootCausalHash) <- PG.runTransactionMode PG.ReadCommitted PG.Read $ Codebase.expectLooseCodeRoot codebase
   Codebase.cachedCodebaseResponse authZReceipt codebaseLoc "definitions-by-hash" cacheParams rootCausalId $ do
     PG.runTransactionMode PG.ReadCommitted PG.ReadWrite $ do
@@ -346,7 +346,7 @@ namespacesByNameEndpoint (AuthN.MaybeAuthedUserID callerUserId) userHandle (from
   let codebaseLoc = Codebase.codebaseLocationForUserCodebase codebaseOwnerUserId
   authZReceipt <- AuthZ.permissionGuard $ AuthZ.checkReadUserCodebase callerUserId codebaseOwner path
   let codebase = Codebase.codebaseEnv authZReceipt codebaseLoc
-  unisonRuntime <- asks Env.sandboxedRuntime
+  unisonRuntime <- Env.getSandboxedRuntime
   (rootCausalId, _rootCausalHash) <- PG.runTransactionMode PG.ReadCommitted PG.Read $ Codebase.expectLooseCodeRoot codebase
   Codebase.cachedCodebaseResponse authZReceipt codebaseLoc "namespaces-by-name" cacheParams rootCausalId $ do
     PG.runTransactionModeOrRespondError PG.ReadCommitted PG.ReadWrite $ do
@@ -397,7 +397,7 @@ getUserReadmeEndpoint (AuthN.MaybeAuthedUserID callerUserId) userHandle = do
   let path = Codebase.publicRoot
   authZReceipt <- AuthZ.permissionGuard $ AuthZ.checkReadUserCodebase callerUserId codebaseOwner path
   let codebase = Codebase.codebaseEnv authZReceipt codebaseLoc
-  unisonRuntime <- asks Env.sandboxedRuntime
+  unisonRuntime <- Env.getSandboxedRuntime
   (rootCausalId, _rootCausalHash) <- PG.runTransactionMode PG.ReadCommitted PG.Read $ Codebase.expectLooseCodeRoot codebase
   Codebase.cachedCodebaseResponse authZReceipt codebaseLoc "get-user-readme" cacheParams rootCausalId $ do
     PG.runTransactionMode PG.ReadCommitted PG.ReadWrite $ do

@@ -219,7 +219,7 @@ projectDiffTermsEndpoint (AuthN.MaybeAuthedUserID callerUserId) userHandle proje
       pure (oldNP, newNP)
 
     let cacheKeys = [IDs.toText projectId, IDs.toText oldShortHand, IDs.toText newShortHand, Caching.branchIdCacheKey oldBhId, Caching.branchIdCacheKey newBhId, Name.toText oldTermName, Name.toText newTermName]
-    unisonRuntime <- asks Env.sandboxedRuntime
+    unisonRuntime <- Env.getSandboxedRuntime
     Caching.cachedResponse authZReceipt "project-diff-terms" cacheKeys do
       result <- PG.tryRunTransaction $ do
         CR.withCodebaseRuntime oldCodebase unisonRuntime \oldRuntime ->
@@ -266,7 +266,7 @@ projectDiffTypesEndpoint (AuthN.MaybeAuthedUserID callerUserId) userHandle proje
       pure (oldNP, newNP)
 
     let cacheKeys = [IDs.toText projectId, IDs.toText oldShortHand, IDs.toText newShortHand, Caching.branchIdCacheKey oldBhId, Caching.branchIdCacheKey newBhId, Name.toText oldTypeName, Name.toText newTypeName]
-    unisonRuntime <- asks Env.sandboxedRuntime
+    unisonRuntime <- Env.getSandboxedRuntime
     Caching.cachedResponse authZReceipt "project-diff-types" cacheKeys do
       result <- PG.tryRunTransaction do
         CR.withCodebaseRuntime oldCodebase unisonRuntime \oldRuntime ->

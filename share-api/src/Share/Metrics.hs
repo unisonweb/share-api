@@ -8,6 +8,7 @@ module Share.Metrics
   ( serveMetricsMiddleware,
     requestMetricsMiddleware,
     tickUserSignup,
+    tickUnisonRuntimeRecycle,
     recordBackgroundImportDuration,
     recordDefinitionSearchIndexDuration,
     recordCausalDiffDuration,
@@ -285,6 +286,23 @@ numUsersWithTickets =
 tickUserSignup :: (MonadIO m) => m ()
 tickUserSignup = liftIO do
   Prom.withLabel userSignupsCounter (tShow Deployment.deployment, "share-api") Prom.incCounter
+
+{-# NOINLINE unisonRuntimeRecyclesCounter #-}
+unisonRuntimeRecyclesCounter :: Prom.Vector Prom.Label2 Prom.Counter
+unisonRuntimeRecyclesCounter =
+  Prom.unsafeRegister $
+    Prom.vector ("deployment", "service") $
+      Prom.counter info
+  where
+    info =
+      Prom.Info
+        "share_unison_runtime_recycles_total"
+        "The number of times the Unison runtime has been replaced with a fresh one to free memory"
+
+-- | Record that the Unison runtime was recycled.
+tickUnisonRuntimeRecycle :: (MonadIO m) => m ()
+tickUnisonRuntimeRecycle = liftIO $ do
+  Prom.withLabel unisonRuntimeRecyclesCounter (deployment, service) Prom.incCounter
 
 -- | Runs the provided action at most once every interval, will return previous results until
 -- it's time to run again.

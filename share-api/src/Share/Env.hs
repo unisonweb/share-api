@@ -28,6 +28,7 @@ import Share.Env.Types
 import Share.JWT qualified as JWT
 import Share.Prelude
 import Share.Telemetry.Setup qualified as Telemetry
+import Share.UnisonRuntime qualified as UnisonRuntime
 import Share.Utils.Deployment qualified as Deployment
 import Share.Utils.Logging qualified as Logging
 import Share.Utils.Servant.Cookies qualified as Cookies
@@ -38,8 +39,6 @@ import System.Log.FastLogger qualified as FL
 import System.Log.Raven qualified as Sentry
 import System.Log.Raven.Transport.HttpConduit qualified as Sentry
 import System.Log.Raven.Types qualified as Sentry
-import Unison.Runtime.Interface as RT
-import Unison.Runtime.JIT qualified as JIT
 
 withEnv :: (Env () -> IO a) -> IO a
 withEnv action = do
@@ -128,8 +127,11 @@ withEnv action = do
   let pgSettings = Pool.settings [Pool.staticConnectionSettings postgresConfig, Pool.size postgresConnMax, Pool.acquisitionTimeout pgConnectionAcquisitionTimeout, Pool.idlenessTimeout pgConnectionMaxIdleTime, Pool.agingTimeout pgConnectionMaxLifetime]
   pgConnectionPool <- Pool.acquire pgSettings
   timeCache <- FL.newTimeCache FL.simpleTimeFormat -- E.g. 05/Sep/2023:13:23:56 -0700
-  jit <- JIT.readConfig >>= JIT.newJIT
-  sandboxedRuntime <- RT.startRuntime jit True RT.Persistent
+  sandboxedRuntime <- UnisonRuntime.newSandboxedRuntime
+  runtimeRecycleConfig <- do
+    memoryThresholdMB <- fromMaybe 5120 <$> maybeEnv "SHARE_RUNTIME_RECYCLE_MEMORY_MB" (pure . maybeToEither "Expected a whole number of MiB, 0 to disable recycling" . mfilter (>= 0) . readMaybe)
+    intervalMinutes <- fromMaybe 30 <$> maybeEnv "SHARE_RUNTIME_RECYCLE_INTERVAL_MINUTES" (pure . maybeToEither "Expected a positive whole number of minutes" . mfilter (> 0) . readMaybe)
+    pure UnisonRuntime.RecycleConfig {memoryThresholdMB, intervalMinutes}
 
   proxiedHttpClient <- do
     if Deployment.onLocal

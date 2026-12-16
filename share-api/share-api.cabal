@@ -35,6 +35,7 @@ library
       Share.BackgroundJobs.Diffs.Types
       Share.BackgroundJobs.Errors
       Share.BackgroundJobs.Monad
+      Share.BackgroundJobs.RuntimeRecycling
       Share.BackgroundJobs.Search.DefinitionSync
       Share.BackgroundJobs.Search.DefinitionSync.Types
       Share.BackgroundJobs.Webhooks.Queries
@@ -118,6 +119,7 @@ library
       Share.Telemetry
       Share.Telemetry.Setup
       Share.Ticket
+      Share.UnisonRuntime
       Share.User
       Share.UserProfile
       Share.Utils.Caching
