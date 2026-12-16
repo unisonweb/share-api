@@ -94,7 +94,7 @@ main = do
       parsed = runIdentity (Parsers.parseFile "aliases.u" "type alias Count = Nat\ntype alias Outer = Count\ntype alias Box a = [a]\ntype alias Convert = Boolean -> Nat" parsing) :: Either (Parser.Err Symbol) (UF.UnisonFile Symbol Ann)
   file <- either (fail . show) pure parsed
   let implicitParsing = parsing {Parser.allowImplicitSyntax = True}
-      source = "type alias Callback = Boolean => Nat -> Nat\ntype alias AliasCallback = Callback\nstructural class Counter = { value : Nat }\ngiven counter : Counter = Counter.Counter 17\npicked : Nat\npicked = Counter.value"
+      source = "type alias Callback = Boolean => Nat -> Nat\ntype alias AliasCallback = Callback\nstructural type Handler = Handler (Nat => Nat)\nstructural class Counter = { value : Nat }\ngiven counter : Counter = Counter.Counter 17\npicked : Nat\npicked = Counter.value"
       parsedClass = runIdentity (Parsers.parseFile "counter.u" source implicitParsing) :: Either (Parser.Err Symbol) (UF.UnisonFile Symbol Ann)
   classFile <- either (fail . show) pure parsedClass
   let tcEnv = runIdentity (Files.computeTypecheckingEnvironment (Files.ShouldUseTndr'Yes implicitParsing) [] (const (pure Builtin.typeLookup)) classFile)
@@ -303,6 +303,24 @@ checkAliases file checked = do
         let (_, rid, _, body, ty) = UF.hashTermsId checked Map.! Var.named key
         uploadOne rid (wireTerm rid body ty)
         pure (Reference.fromId rid)
+  -- The public type is Nat. Only an annotation inside the stored body
+  -- requires an implicit-aware decoder.
+  let nat = Type.nat External
+      arg = Var.named "d"
+      identity = Term.lam External (External, arg) (Term.var External arg)
+      qualified = Term.ann External identity (Type.implicitArrow External nat nat)
+      applied = Term.app External qualified (Term.nat External 42)
+      name = Var.named "applied" :: Symbol
+      (appliedId, _, _, _) = Hashing.crashOnHashingWarning (Hashing.hashTermComponents (Map.singleton name (applied, nat, ()))) Map.! name
+  uploadOne appliedId (wireTerm appliedId applied nat)
+  annotation <- Sync.firstImplicitComponent other [hashOf appliedId]
+  check "nested term annotation escaped detection" (annotation == Just (hashOf appliedId, True))
+  let (handlerId@(Reference.Id handlerHash _), handler) = UF.dataDeclarationsId' checked Map.! Var.named "Handler"
+      handlerDecl = Cv.decl1to2 handlerHash (Right handler)
+      localHandler = Decl.rmap (bimap (\builtin -> if builtin == "Nat" then 0 else error "unexpected builtin") (fmap (const (error "unexpected dependency")))) handlerDecl
+  uploadOne handlerId (Wire.DC (Wire.DeclComponent [(Wire.LocalIds ["Nat"] [], putBytes Serialization.putDeclElement localHandler)]))
+  constructor <- Sync.firstImplicitComponent other [hashOf handlerId]
+  check "implicit arrow inside constructor escaped detection" (constructor == Just (hashOf handlerId, False))
   let callback = UF.typeAliasesId' checked Map.! Var.named "Callback"
       nestedCallback = UF.typeAliasesId' checked Map.! Var.named "AliasCallback"
       (callbackId, callbackEntity) = wireFunction (Type.ref External (Reference.fromId (fst nestedCallback)))
