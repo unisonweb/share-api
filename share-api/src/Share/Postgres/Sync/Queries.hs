@@ -3,6 +3,7 @@
 -- | Queries related to sync and temp entities.
 module Share.Postgres.Sync.Queries
   ( expectEntity,
+    firstImplicitComponent,
     entityLocations,
     saveTempEntityInMain,
     saveTempEntities,
@@ -100,6 +101,19 @@ expectEntity codebase hash = do
     PatchEntity -> do
       patchId <- HashQ.expectPatchIdsOf codebase id (fromHash32 @PatchHash hash)
       Share.P <$> PatchQ.expectPatchEntity patchId
+
+-- Only check hashes after the caller has verified their download tokens.
+firstImplicitComponent :: (QueryM m) => CodebaseEnv -> [Hash32] -> m (Maybe (Hash32, Bool))
+firstImplicitComponent CodebaseEnv {codebaseOwner} hashes =
+  query1Row
+    [sql|
+  WITH requested(hash) AS (SELECT * FROM ^{singleColumnTable hashes})
+  SELECT ch.base32, ic.is_term FROM requested r
+  JOIN component_hashes ch ON ch.base32 = r.hash
+  JOIN serialized_components sc ON sc.user_id = #{codebaseOwner} AND sc.component_hash_id = ch.id
+  JOIN implicit_arrow_components ic ON ic.bytes_id = sc.bytes_id
+  LIMIT 1
+  |]
 
 -- | Determine the kind of an arbitrary hash.
 expectEntityKindForHash :: (QueryM m, HasCallStack) => Hash32 -> m EntityKind

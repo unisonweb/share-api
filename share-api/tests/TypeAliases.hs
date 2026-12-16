@@ -33,10 +33,13 @@ import Share.IDs (UserId)
 import Share.NamespaceDiffs qualified as Diffs
 import Share.Postgres qualified as PG
 import Share.Postgres.Causal.Queries qualified as Causal
+import Share.Postgres.Cursors qualified as Cursor
 import Share.Postgres.NameLookups.Queries qualified as Lookups
 import Share.Postgres.NamesPerspective.Ops qualified as NPOps
 import Share.Postgres.Sync.Queries qualified as Sync
 import Share.Utils.Postgres (RawLazyBytes (..))
+import Share.Web.UCM.Sync.Impl qualified as Download
+import Share.Web.UCM.SyncV2.Queries qualified as Streaming
 import System.Environment (lookupEnv)
 import U.Codebase.Branch qualified as Branch
 import U.Codebase.Decl qualified as Decl
@@ -91,7 +94,7 @@ main = do
       parsed = runIdentity (Parsers.parseFile "aliases.u" "type alias Count = Nat\ntype alias Outer = Count\ntype alias Box a = [a]\ntype alias Convert = Boolean -> Nat" parsing) :: Either (Parser.Err Symbol) (UF.UnisonFile Symbol Ann)
   file <- either (fail . show) pure parsed
   let implicitParsing = parsing {Parser.allowImplicitSyntax = True}
-      source = "type alias Callback = Boolean => Nat -> Nat\ntype alias AliasCallback = Callback\nstructural class Counter = { value : Nat }\ngiven counter : Counter = Counter.Counter 17\npicked : Nat\npicked = Counter.value"
+      source = "type alias Callback = Boolean => Nat -> Nat\ntype alias AliasCallback = Callback\nstructural type Handler = Handler (Nat => Nat)\nstructural class Counter = { value : Nat }\ngiven counter : Counter = Counter.Counter 17\npicked : Nat\npicked = Counter.value"
       parsedClass = runIdentity (Parsers.parseFile "counter.u" source implicitParsing) :: Either (Parser.Err Symbol) (UF.UnisonFile Symbol Ann)
   classFile <- either (fail . show) pure parsedClass
   let tcEnv = runIdentity (Files.computeTypecheckingEnvironment (Files.ShouldUseTndr'Yes implicitParsing) [] (const (pure Builtin.typeLookup)) classFile)
@@ -213,6 +216,13 @@ checkAliases file checked = do
   check "implicit signature rendered incorrectly" (foldMap segment signature == "Boolean => Nat -> Nat")
   explicitRef <- upload codebase owner explicit
   implicitRef <- upload other stranger implicit
+  check "missing feature header enabled implicit arrows" (not (Download.supportsImplicitArrows Nothing))
+  check "feature name matched a substring" (not (Download.supportsImplicitArrows (Just "no-implicit-arrows")))
+  check "feature list ignored implicit arrows" (Download.supportsImplicitArrows (Just "other, implicit-arrows , future"))
+  blocked <- Sync.firstImplicitComponent other [hashOf implicitRef]
+  check "legacy client could download an implicit term" (blocked == Just (hashOf implicitRef, True))
+  allowed <- Sync.firstImplicitComponent codebase [hashOf explicitRef, hashOf implicitRef]
+  check "explicit term blocked by a different owner's implicit term" (isNothing allowed)
   check "explicit and implicit arrows hash identically" (explicitRef /= implicitRef)
   hidden <- Codebase.loadV1TermAndTypeByRefIdsOf codebase id implicitRef
   check "implicit definition leaked across owners" (isNothing hidden)
@@ -293,11 +303,43 @@ checkAliases file checked = do
         let (_, rid, _, body, ty) = UF.hashTermsId checked Map.! Var.named key
         uploadOne rid (wireTerm rid body ty)
         pure (Reference.fromId rid)
+  -- The public type is Nat. Only an annotation inside the stored body
+  -- requires an implicit-aware decoder.
+  let nat = Type.nat External
+      arg = Var.named "d"
+      identity = Term.lam External (External, arg) (Term.var External arg)
+      qualified = Term.ann External identity (Type.implicitArrow External nat nat)
+      applied = Term.app External qualified (Term.nat External 42)
+      name = Var.named "applied" :: Symbol
+      (appliedId, _, _, _) = Hashing.crashOnHashingWarning (Hashing.hashTermComponents (Map.singleton name (applied, nat, ()))) Map.! name
+  uploadOne appliedId (wireTerm appliedId applied nat)
+  annotation <- Sync.firstImplicitComponent other [hashOf appliedId]
+  check "nested term annotation escaped detection" (annotation == Just (hashOf appliedId, True))
+  let (handlerId@(Reference.Id handlerHash _), handler) = UF.dataDeclarationsId' checked Map.! Var.named "Handler"
+      handlerDecl = Cv.decl1to2 handlerHash (Right handler)
+      localHandler = Decl.rmap (bimap (\builtin -> if builtin == "Nat" then 0 else error "unexpected builtin") (fmap (const (error "unexpected dependency")))) handlerDecl
+  uploadOne handlerId (Wire.DC (Wire.DeclComponent [(Wire.LocalIds ["Nat"] [], putBytes Serialization.putDeclElement localHandler)]))
+  constructor <- Sync.firstImplicitComponent other [hashOf handlerId]
+  check "implicit arrow inside constructor escaped detection" (constructor == Just (hashOf handlerId, False))
   let callback = UF.typeAliasesId' checked Map.! Var.named "Callback"
       nestedCallback = UF.typeAliasesId' checked Map.! Var.named "AliasCallback"
       (callbackId, callbackEntity) = wireFunction (Type.ref External (Reference.fromId (fst nestedCallback)))
   forM_ [callback, nestedCallback] $ \(rid, a) -> uploadOne rid (wireAlias a)
+  blockedAlias <- Sync.firstImplicitComponent other [hashOf (fst nestedCallback), hashOf (fst callback)]
+  check "implicit arrow in alias body escaped detection" (blockedAlias == Just (hashOf (fst callback), False))
+  allowedAlias <- Sync.firstImplicitComponent other [hashOf (fst nestedCallback)]
+  check "indirect reference incorrectly flagged as an implicit encoding" (isNothing allowedAlias)
   uploadOne callbackId callbackEntity
+  -- Neither visible definition contains the tag. The only unsupported
+  -- encoding is in the transitive dependency of AliasCallback.
+  (root, _) <- namespaceFor other callbackId (fst nestedCallback) mempty mempty
+  (causal, _) <- Causal.saveCausal other Nothing Nothing root mempty
+  cursor <- Streaming.allSerializedDependenciesOfCausalCursor other causal mempty False
+  first <- Cursor.fetchN cursor 1
+  check "stream would emit data before the unsupported dependency" $
+    case maybe [] toList first of
+      [(_, hash, Just False)] -> hash == hashOf (fst callback)
+      _ -> False
   uploadOne classId classEntity
   _ <- uploadBinding "Counter.value"
   dictionaryRef <- uploadBinding "counter"

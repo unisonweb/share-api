@@ -32,6 +32,7 @@ import Share.Web.App
 import Share.Web.Authorization qualified as AuthZ
 import Share.Web.Errors
 import Share.Web.UCM.Sync.HashJWT qualified as HashJWT
+import Share.Web.UCM.Sync.Impl (supportsImplicitArrows, unsupportedComponent)
 import Share.Web.UCM.SyncV2.Queries qualified as SSQ
 import Share.Web.UCM.SyncV2.Types (IsCausalSpine (..), IsLibRoot (..))
 import U.Codebase.Sqlite.Orphans ()
@@ -48,10 +49,10 @@ batchSize = 1000
 streamSettings :: Hash32 -> Maybe SyncV2.BranchRef -> StreamInitInfo
 streamSettings rootCausalHash rootBranchRef = StreamInitInfo {version = SyncV2.Version 1, entitySorting = SyncV2.DependenciesFirst, numEntities = Nothing, rootCausalHash, rootBranchRef}
 
-server :: Maybe UserId -> SyncV2.Routes WebAppServer
-server mayUserId =
+server :: Maybe Text -> Maybe UserId -> SyncV2.Routes WebAppServer
+server features mayUserId =
   SyncV2.Routes
-    { downloadEntitiesStream = downloadEntitiesStreamImpl mayUserId,
+    { downloadEntitiesStream = downloadEntitiesStreamImpl (supportsImplicitArrows features) mayUserId,
       causalDependenciesStream = causalDependenciesStreamImpl mayUserId
     }
 
@@ -66,8 +67,8 @@ parseBranchRef (SyncV2.BranchRef branchRef) =
     parseRelease :: Maybe (Either ProjectReleaseShortHand ProjectBranchShortHand)
     parseRelease = fmap Left . eitherToMaybe $ IDs.fromText @ProjectReleaseShortHand branchRef
 
-downloadEntitiesStreamImpl :: Maybe UserId -> SyncV2.DownloadEntitiesRequest -> WebApp (SourceIO (SyncV2.CBORStream SyncV2.DownloadEntitiesChunk))
-downloadEntitiesStreamImpl mayCallerUserId (SyncV2.DownloadEntitiesRequest {causalHash = causalHashJWT, branchRef, knownHashes}) = do
+downloadEntitiesStreamImpl :: Bool -> Maybe UserId -> SyncV2.DownloadEntitiesRequest -> WebApp (SourceIO (SyncV2.CBORStream SyncV2.DownloadEntitiesChunk))
+downloadEntitiesStreamImpl supportsImplicit mayCallerUserId (SyncV2.DownloadEntitiesRequest {causalHash = causalHashJWT, branchRef, knownHashes}) = do
   either emitErr id <$> runExceptT do
     addRequestTag "branch-ref" (SyncV2.unBranchRef branchRef)
     HashJWTClaims {hash = causalHash} <- lift (HashJWT.verifyHashJWT mayCallerUserId causalHashJWT >>= either respondError pure)
@@ -77,19 +78,29 @@ downloadEntitiesStreamImpl mayCallerUserId (SyncV2.DownloadEntitiesRequest {caus
         CodebaseLoadingErrorUserNotFound userHandle -> SyncV2.DownloadEntitiesUserNotFound (IDs.toText userHandle)
         CodebaseLoadingErrorNoReadPermission branchRef -> SyncV2.DownloadEntitiesNoReadPermission branchRef
         CodebaseLoadingErrorInvalidBranchRef err branchRef -> SyncV2.DownloadEntitiesInvalidBranchRef err branchRef
-    q <- UnliftIO.atomically $ do
-      q <- STM.newTBMQueue 10
-      STM.writeTBMQueue q (Vector.singleton $ InitialC $ streamSettings causalHash (Just branchRef))
-      pure q
+    q <- UnliftIO.atomically $ STM.newTBMQueue 10
     streamResults <- lift $ UnliftIO.toIO do
       Logging.logInfoText "Starting download entities stream"
       PG.runTransactionMode PG.ReadCommitted PG.ReadWrite $ do
         (_bhId, causalId) <- CausalQ.expectCausalIdsOf codebase id (hash32ToCausalHash causalHash)
         let knownCausalHashes = Set.map hash32ToCausalHash knownHashes
-        cursor <- SSQ.allSerializedDependenciesOfCausalCursor codebase causalId knownCausalHashes
-        Cursor.foldBatched cursor batchSize \batch -> do
-          let entityChunkBatch = batch <&> \(entityCBOR, hash) -> EntityC (EntityChunk {hash, entityCBOR})
-          PG.transactionUnsafeIO $ STM.atomically $ STM.writeTBMQueue q entityChunkBatch
+        cursor <- SSQ.allSerializedDependenciesOfCausalCursor codebase causalId knownCausalHashes supportsImplicit
+        let send batch = PG.transactionUnsafeIO $ STM.atomically $ STM.writeTBMQueue q batch
+            sendEntities batch = send (batch <&> \(entityCBOR, hash, _) -> EntityC (EntityChunk {hash, entityCBOR}))
+            start = send (Vector.singleton $ InitialC $ streamSettings causalHash (Just branchRef))
+            stream = Cursor.foldBatched cursor batchSize sendEntities
+        if supportsImplicit
+          then start >> stream
+          else do
+            -- Unsupported components sort first. Check before sending even
+            -- the initial chunk, which older clients treat as success.
+            first <- Cursor.fetchN cursor 1
+            case first >>= (Vector.!? 0) of
+              Just (_, hash, Just isTerm) ->
+                send (Vector.singleton (ErrorC (ErrorChunk (SyncV2.DownloadEntitiesEntityValidationFailure (unsupportedComponent hash isTerm)))))
+              _ -> do
+                start
+                for_ first \batch -> sendEntities batch >> stream
         PG.transactionUnsafeIO $ STM.atomically $ STM.closeTBMQueue q
     pure $ sourceIOWithAsync streamResults $ conduitToSourceIO do
       queueToCBORStream q

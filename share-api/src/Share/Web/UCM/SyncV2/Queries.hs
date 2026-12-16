@@ -15,8 +15,8 @@ import U.Codebase.Sqlite.TempEntity (TempEntity)
 import Unison.Hash32 (Hash32)
 import Unison.SyncV2.Types (CBORBytes)
 
-allSerializedDependenciesOfCausalCursor :: (QueryM m) => CodebaseEnv -> CausalId -> Set CausalHash -> m (PGCursor (CBORBytes TempEntity, Hash32))
-allSerializedDependenciesOfCausalCursor (CodebaseEnv {codebaseOwner}) cid exceptCausalHashes = do
+allSerializedDependenciesOfCausalCursor :: (QueryM m) => CodebaseEnv -> CausalId -> Set CausalHash -> Bool -> m (PGCursor (CBORBytes TempEntity, Hash32, Maybe Bool))
+allSerializedDependenciesOfCausalCursor (CodebaseEnv {codebaseOwner}) cid exceptCausalHashes supportsImplicit = do
   -- Create a temp table for storing the dependencies we know the calling client already has.
   execute_ [sql| CREATE TEMP TABLE except_causals (causal_id INTEGER PRIMARY KEY ) ON COMMIT DROP |]
   execute_ [sql| CREATE TEMP TABLE except_components ( component_hash_id INTEGER PRIMARY KEY ) ON COMMIT DROP |]
@@ -54,7 +54,7 @@ allSerializedDependenciesOfCausalCursor (CodebaseEnv {codebaseOwner}) cid except
       ON CONFLICT DO NOTHING
     |]
   cursor <-
-    PGCursor.newRowCursor @(CBORBytes TempEntity, Hash32, Maybe Int32)
+    PGCursor.newRowCursor @(CBORBytes TempEntity, Hash32, Maybe Int32, Maybe Bool)
       "serialized_entities"
       [sql|
         WITH RECURSIVE transitive_causals(causal_id, causal_hash, causal_namespace_hash_id) AS (
@@ -177,29 +177,30 @@ allSerializedDependenciesOfCausalCursor (CodebaseEnv {codebaseOwner}) cid except
                     WHERE NOT EXISTS (SELECT FROM except_components ec WHERE ec.component_hash_id = ref.component_hash_id)
             )
         )
-           (SELECT bytes.bytes, ch.base32, cd.depth
+           (SELECT bytes.bytes, ch.base32, cd.depth, ic.is_term AS unsupported
              FROM transitive_components tc
                JOIN serialized_components sc ON sc.user_id = #{codebaseOwner} AND tc.component_hash_id = sc.component_hash_id
+               LEFT JOIN implicit_arrow_components ic ON NOT #{supportsImplicit} AND ic.bytes_id = sc.bytes_id
                JOIN bytes ON sc.bytes_id = bytes.id
                JOIN component_hashes ch ON tc.component_hash_id = ch.id
                LEFT JOIN component_depth cd ON ch.id = cd.component_hash_id
            )
            UNION ALL
-           (SELECT bytes.bytes, ap.patch_hash, pd.depth
+           (SELECT bytes.bytes, ap.patch_hash, pd.depth, NULL::boolean
              FROM all_patches ap
                JOIN serialized_patches sp ON ap.patch_id = sp.patch_id
                JOIN bytes ON sp.bytes_id = bytes.id
                LEFT JOIN patch_depth pd ON ap.patch_id = pd.patch_id
            )
            UNION ALL
-           (SELECT bytes.bytes, an.namespace_hash, nd.depth
+           (SELECT bytes.bytes, an.namespace_hash, nd.depth, NULL::boolean
              FROM all_namespaces an
                JOIN serialized_namespaces sn ON an.namespace_hash_id = sn.namespace_hash_id
                JOIN bytes ON sn.bytes_id = bytes.id
                LEFT JOIN namespace_depth nd ON an.namespace_hash_id = nd.namespace_hash_id
            )
            UNION ALL
-           (SELECT bytes.bytes, tc.causal_hash, cd.depth
+           (SELECT bytes.bytes, tc.causal_hash, cd.depth, NULL::boolean
              FROM transitive_causals tc
                JOIN serialized_causals sc ON tc.causal_id = sc.causal_id
                JOIN bytes ON sc.bytes_id = bytes.id
@@ -207,14 +208,16 @@ allSerializedDependenciesOfCausalCursor (CodebaseEnv {codebaseOwner}) cid except
            )
            -- Put them in dependency order, nulls come first because we want to bail and
            -- report an error if we are somehow missing a depth.
-           ORDER BY depth ASC NULLS FIRST
+           -- Incompatible rows come first so the stream can fail before
+           -- emitting a single entity, including for transitive dependencies.
+           ORDER BY unsupported ASC NULLS LAST, depth ASC NULLS FIRST
   |]
   pure
-    ( cursor <&> \(bytes, hash, depth) -> case depth of
+    ( cursor <&> \(bytes, hash, depth, unsupported) -> case depth of
         -- This should never happen, but is a sanity check in case we're missing a depth.
         -- Better than silently omitting a required result.
         Nothing -> error $ "allSerializedDependenciesOfCausalCursor: Missing depth for entity: " <> show hash
-        Just _ -> (bytes, hash)
+        Just _ -> (bytes, hash, unsupported)
     )
 
 spineAndLibDependenciesOfCausalCursor :: (QueryM m) => CodebaseEnv -> CausalId -> m (PGCursor (Hash32, IsCausalSpine, IsLibRoot))
