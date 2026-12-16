@@ -17,6 +17,8 @@ module Share.Backend
     Backend.bestNameForTerm,
     Backend.bestNameForType,
     Backend.termsToSyntax,
+    renderTerms,
+    renderTypes,
     Backend.termsToSyntaxOf,
     typesToSyntax,
     typesToSyntaxOf,
@@ -35,6 +37,7 @@ module Share.Backend
 where
 
 import Control.Lens hiding ((??))
+import Control.Monad.Writer (runWriter)
 import Data.Bifoldable (bifoldMap)
 import Data.List (unzip4, zipWith4, zipWith5)
 import Data.List qualified as List
@@ -42,12 +45,14 @@ import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Share.Codebase qualified as Codebase
 import Share.Codebase.CodeCache qualified as CC
-import Share.Codebase.Types (CodeCache, CodebaseRuntime (CodebaseRuntime, cachedEvalResult))
+import Share.Codebase.Types (CodeCache (codeCacheCodebaseEnv), CodebaseRuntime (CodebaseRuntime, cachedEvalResult))
 import Share.Postgres (QueryM)
 import Share.Postgres qualified as PG
 import Share.Postgres.Causal.Conversions (namespaceStatsPgToV2)
 import Share.Postgres.Causal.Queries qualified as CausalQ
 import Share.Postgres.Definitions.Queries qualified as DefnQ
+import Share.Postgres.NameLookups.Queries qualified as Lookups
+import Share.Postgres.NamesPerspective.Types (NamesPerspective, perspectiveRootBranchHashId)
 import Share.Prelude
 import Share.Utils.Lens (asListOfDeduped)
 import U.Codebase.Branch qualified as V2Branch
@@ -65,6 +70,7 @@ import Unison.Codebase.Runtime.Profile (ProfileSpec (..))
 import Unison.Codebase.SqliteCodebase.Conversions qualified as Cv
 import Unison.ConstructorType qualified as CT
 import Unison.DataDeclaration qualified as DD
+import Unison.DataDeclaration.Dependencies qualified as Dependencies
 import Unison.HashQualified qualified as HQ
 import Unison.Hashing.V2.Convert qualified as Hashing
 import Unison.LabeledDependency qualified as LD
@@ -73,6 +79,7 @@ import Unison.Name qualified as Name
 import Unison.NameSegment.Internal (NameSegment (..))
 import Unison.Parser.Ann (Ann)
 import Unison.PrettyPrintEnv qualified as PPE
+import Unison.PrettyPrintEnv.Util qualified as PPE
 import Unison.PrettyPrintEnvDecl qualified as PPED
 import Unison.Reference (Reference, TermReference, TypeReference)
 import Unison.Reference qualified as Reference
@@ -88,18 +95,21 @@ import Unison.Syntax.DeclPrinter qualified as DeclPrinter
 import Unison.Syntax.HashQualifiedPrime qualified as HQ' (toText)
 import Unison.Syntax.NamePrinter (SyntaxText)
 import Unison.Syntax.NamePrinter qualified as NP
+import Unison.Syntax.TermPrinter qualified as TermPrinter
 import Unison.Term qualified as Term
 import Unison.Term qualified as V1
 import Unison.Term qualified as V1Term
 import Unison.Type (Type)
 import Unison.Type qualified as Type
 import Unison.Type qualified as V1
+import Unison.TypeAlias qualified as Alias
 import Unison.Typechecker qualified as Typechecker
 import Unison.Util.AnnotatedText (AnnotatedText)
 import Unison.Util.Pretty (Width)
 import Unison.Util.Pretty qualified as Pretty
 import Unison.Util.SyntaxText qualified as UST
 import Unison.Var (Var)
+import Unison.Var qualified as Var
 
 -- Type slots may hold declarations or persistent aliases.
 data DefinitionResults = DefinitionResults
@@ -450,3 +460,96 @@ typeDeclHeader codebase ppe r = case Reference.toId r of
     pure (DisplayObject.BuiltinObject (Backend.formatTypeName ppe r))
   where
     name = PPE.typeName ppe r
+
+-- A plain result type can hide a dictionary application. Look up direct
+-- callees once per batch and reuse the request's code cache.
+renderTerms ::
+  (QueryM m) =>
+  CodeCache scope ->
+  NamesPerspective m ->
+  Suffixify ->
+  Width ->
+  PPED.PrettyPrintEnvDecl ->
+  [(Maybe Name.Name, TermReference, DisplayObject (Type Symbol Ann) (Term.Term Symbol Ann))] ->
+  m [DisplayObject SyntaxText SyntaxText]
+renderTerms cache np suff width pped inputs = do
+  (marked, _) <- Lookups.markedDefinitions (perspectiveRootBranchHashId np) [(name, ref) | (Just name, ref, _) <- inputs]
+  let deps = Set.toList . Set.unions $ [Term.termDependencies body | (_, _, UserObject body) <- inputs]
+      ids = [rid | Reference.DerivedId rid <- deps]
+  callees <- CC.getTermsAndTypesByRefIdsOf cache traversed ids
+  let roots = foldMap (Type.dependencies . snd) [pair | Just pair <- callees] <> foldMap Term.typeDependencies [body | (_, _, UserObject body) <- inputs]
+  implicitAliases <- qualifiedAliases cache roots
+  let qualified t = hasImplicitArrow t || not (Set.disjoint implicitAliases (Type.dependencies t))
+      annotated (Term.Ann' body t) = qualified t || annotated body
+      annotated tm = any annotated (ABT.out tm)
+      qualifiedRefs = Set.fromList [Reference.fromId rid | (rid, Just (_, typ)) <- zip ids callees, qualified typ]
+      render (mayName, ref, obj) =
+        let given = maybe False (\name -> Set.member (name, ref) marked) mayName
+            biased = maybe pped (\name -> PPED.biasTo [name] pped) mayName
+            nameEnv = if suffixified suff then PPED.suffixifiedPPE biased else PPED.unsuffixifiedPPE biased
+            bodyEnv = if suffixified suff then PPED.suffixifiedPPE biased else PPE.declarationPPE biased ref
+            binding = PPE.termName nameEnv (Referent.Ref ref)
+            printer = if given then TermPrinter.prettyGivenBindingExplicit else TermPrinter.prettyBindingExplicit
+         in case obj of
+              UserObject (Term.Ann' body typ)
+                | given || qualified typ || annotated body || not (Set.disjoint qualifiedRefs (Term.termDependencies body)) ->
+                    UserObject (Pretty.render width (printer bodyEnv binding body typ))
+              _ -> snd (Backend.termsToSyntaxOf suff width biased id (ref, obj))
+  pure (map render inputs)
+
+hasImplicitArrow :: Type Symbol Ann -> Bool
+hasImplicitArrow Type.ImplicitArrow' {} = True
+hasImplicitArrow t = any hasImplicitArrow (ABT.out t)
+
+-- An implicit arrow can be hidden by several layers of aliases. Fetch one
+-- batch per level, then follow reverse edges to classify all callers.
+qualifiedAliases :: (QueryM m) => CodeCache scope -> Set Reference -> m (Set Reference)
+qualifiedAliases cache = collect mempty mempty mempty
+  where
+    collect seen parents marked pending = case [rid | Reference.DerivedId rid <- Set.toList (pending Set.\\ seen)] of
+      [] -> pure (walk parents mempty marked)
+      refs -> do
+        results <- Codebase.loadV1TypeAliasesByRefIdsOf (codeCacheCodebaseEnv cache) traversed refs
+        let aliases = [(Reference.fromId rid, a) | (rid, Just a) <- zip refs results]
+            edges = Map.fromListWith Set.union [(child, Set.singleton ref) | (ref, a) <- aliases, child <- Set.toList (Alias.dependencies a)]
+            direct = Set.fromList [ref | (ref, a) <- aliases, hasImplicitArrow a.body]
+        collect (seen <> pending) (Map.unionWith Set.union parents edges) (marked <> direct) (Map.keysSet edges)
+    walk parents seen pending
+      | Set.null pending = seen
+      | otherwise =
+          let next = foldMap (\ref -> Map.findWithDefault mempty ref parents) pending
+              seen' = seen <> pending
+           in walk parents seen' (next Set.\\ seen')
+
+-- Class getters have different hashes from ordinary record accessors.
+classGetterDependencies :: TypeReference -> TD.TypeDefinition Symbol Ann -> Set LD.LabeledDependency
+classGetterDependencies ref (TD.Declaration (Right decl))
+  | [(_, ty)] <- DD.constructors decl,
+    let vars = [Var.named ("_field" <> tShow i) | i <- [0 .. Type.arity ty - 1]],
+    Just getters <- Dependencies.hashClassFieldAccessors PPE.empty (Var.named "Type") vars ref decl =
+      Set.fromList [LD.TermReference (Reference.fromId rid) | (rid, _, _) <- Map.elems getters]
+classGetterDependencies _ _ = mempty
+
+renderTypes ::
+  (QueryM m) =>
+  NamesPerspective m ->
+  Suffixify ->
+  Width ->
+  PPED.PrettyPrintEnvDecl ->
+  (Set LD.LabeledDependency -> m PPED.PrettyPrintEnvDecl) ->
+  [(Maybe Name.Name, TypeReference, DisplayObject () (TD.TypeDefinition Symbol Ann))] ->
+  m [DisplayObject SyntaxText SyntaxText]
+renderTypes np suff width pped buildPPE inputs = do
+  (_, marked) <- Lookups.markedDefinitions (perspectiveRootBranchHashId np) [(name, ref) | (Just name, ref, _) <- inputs]
+  let getterRefs = Set.unions [classGetterDependencies ref decl | (Just name, ref, UserObject decl) <- inputs, Set.member (name, ref) marked]
+  withGetters <- if Set.null getterRefs then pure pped else PPED.addFallback pped <$> buildPPE getterRefs
+  let render (mayName, ref, obj) =
+        let biased = maybe withGetters (\name -> PPED.biasTo [name] withGetters) mayName
+            ppe = if suffixified suff then PPED.suffixifiedPPE biased else PPED.unsuffixifiedPPE biased
+         in case (mayName, obj) of
+              (Just name, UserObject (TD.Declaration (Right decl)))
+                | Set.member (name, ref) marked,
+                  Just rendered <- DeclPrinter.prettyClassDeclW biased DeclPrinter.RenderUniqueTypeGuids'No ref (PPE.typeName ppe ref) decl ->
+                    UserObject (Pretty.render width (fst (runWriter rendered)))
+              _ -> typeToSyntax suff width biased ref obj
+  pure (map render inputs)

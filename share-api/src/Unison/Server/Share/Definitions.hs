@@ -77,7 +77,6 @@ import Unison.Type (Type)
 import Unison.Type qualified as Type
 import Unison.TypeAlias qualified as TypeAlias
 import Unison.Util.List qualified as List
-import Unison.Util.Map qualified as Map
 import Unison.Util.Pretty (Width)
 import Unison.Util.Set qualified as Set
 
@@ -335,18 +334,18 @@ displayDefinitionByHQName codebase@(CodebaseEnv {codebaseOwner}) perspective roo
       termAndTypePPED <- ppedBuilder drDeps
       typeDefinitions <- do
         let fqnTermAndTypePPE = PPED.unsuffixifiedPPE termAndTypePPED
-        let typeDisplayObjs = Backend.typesToSyntaxOf suffixifyBindings width termAndTypePPED (Map.asList_ . traversed) types
         let typeRefs = types & imap \ref _ -> ref
-        let typeMayNames = typeDisplayObjs & imap \ref _ -> HQ.toName $ PPE.typeNameOrHashOnly fqnTermAndTypePPE ref
+        let typeMayNames = types & imap \ref _ -> HQ.toName $ PPE.typeNameOrHashOnly fqnTermAndTypePPE ref
+        typeDisplayObjs <- (asListOf traversed %%~ Backend.renderTypes perspectiveNP suffixifyBindings width termAndTypePPED ppedBuilder) (Data.zip3 typeMayNames typeRefs types)
         allDocs <- fmap (fromMaybe []) <$> docResultsOf (traversed . _Just) typeMayNames
         let typeInfos = Data.zip4 typeMayNames typeRefs allDocs typeDisplayObjs
         Backend.mkTypeDefinitionsOf termAndTypePPED width traversed typeInfos
 
       termDefinitions <- do
         let fqnTermAndTypePPE = PPED.unsuffixifiedPPE termAndTypePPED
-        let termDisplayObjs = Backend.termsToSyntaxOf suffixifyBindings width termAndTypePPED (Map.asList_ . traversed) terms
         let termRefs = terms & imap \ref _ -> ref
-        let termMayNames = termDisplayObjs & imap \ref _ -> HQ.toName $ PPE.termNameOrHashOnly fqnTermAndTypePPE (Referent.Ref ref)
+        let termMayNames = terms & imap \ref _ -> HQ.toName $ PPE.termNameOrHashOnly fqnTermAndTypePPE (Referent.Ref ref)
+        termDisplayObjs <- (asListOf traversed %%~ Backend.renderTerms rt.codeCache perspectiveNP suffixifyBindings width termAndTypePPED) (Data.zip3 termMayNames termRefs terms)
         allDocs <- fmap (fromMaybe []) <$> docResultsOf (traversed . _Just) termMayNames
         let termInfos = Data.zip4 termMayNames termRefs allDocs termDisplayObjs
         Backend.mkTermDefinitionsOf codebase termAndTypePPED width traversed termInfos
@@ -503,7 +502,7 @@ mkTermDefinitions codebase ppedBuilder namesPerspective width rt includeDocs ref
         -- TODO: properly batchify this
         for allDocRefs $ renderDocRefs codebase ppedBuilder width rt
       else pure (names $> [])
-  let syntaxDOs = snd <$> Backend.termsToSyntaxOf (Suffixify False) width pped traversed (zip refs dos)
+  syntaxDOs <- Backend.renderTerms rt.codeCache namesPerspective (Suffixify False) width pped (zip3 (Just <$> names) refs dos)
   Backend.mkTermDefinitionsOf codebase pped width traversed (zip4 (Just <$> names) refs allRenderedDocs syntaxDOs)
 
 termDisplayObjectLabeledDependencies :: TermReference -> DisplayObject (Type Symbol Ann) (Term Symbol Ann) -> Set LD.LabeledDependency
@@ -588,7 +587,7 @@ mkTypeDefinitions codebase ppedBuilder namesPerspective width rt includeDocs dis
         -- TODO: properly batchify this
         for allDocRefs $ renderDocRefs codebase ppedBuilder width rt
       else pure (names $> [])
-  let syntaxDOs = snd <$> Backend.typesToSyntaxOf (Suffixify False) width pped traversed (zip refs displayObjects)
+  syntaxDOs <- Backend.renderTypes namesPerspective (Suffixify False) width pped ppedBuilder (zip3 (Just <$> names) refs displayObjects)
   Backend.mkTypeDefinitionsOf pped width traversed (zip4 (Just <$> names) refs allRenderedDocs syntaxDOs)
 
 typeDisplayObjectLabeledDependencies :: TypeReference -> DisplayObject () (TD.TypeDefinition Symbol Ann) -> Set LD.LabeledDependency
@@ -638,8 +637,8 @@ hqNameQuery NameSearch {typeSearch, termSearch} hqs = do
       -- Handle query misses correctly
       missingRefs =
         [ HQ.HashOnly x
-          | x <- hashes,
-            isNothing (lookup x termRefs) && isNothing (lookup x typeRefs)
+        | x <- hashes,
+          isNothing (lookup x termRefs) && isNothing (lookup x typeRefs)
         ]
       -- Gather the results
       results =
