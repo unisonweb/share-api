@@ -8,13 +8,11 @@
 
   outputs = { self, nixpkgs, flake-utils }:
     let
-      ghc-version = "928";
+      ghc-version = "9103"; # keep in step with the resolver in stack.yaml
       systemAttrs = flake-utils.lib.eachDefaultSystem (system:
         let
-          pkgs = nixpkgs.legacyPackages."${system}".extend self.overlay;
+          pkgs = nixpkgs.legacyPackages."${system}".extend self.overlays.default;
           ghc = pkgs.haskell.packages."ghc${ghc-version}";
-          nativePackages = pkgs.lib.optionals pkgs.stdenv.isDarwin
-            (with pkgs.darwin.apple_sdk.frameworks; [ Cocoa ]);
 
 
           share-env = pkgs.mkShell {
@@ -31,10 +29,12 @@
               gmp
               pkg-config
               postgresql
+              libpq
+              libpq.pg_config # postgresql-libpq's build runs pg_config
               redis
               sqlite
               zlib
-            ] ++ nativePackages;
+            ];
             # workaround for https://gitlab.haskell.org/ghc/ghc/-/issues/11042
             shellHook = ''
               export LD_LIBRARY_PATH=${pkgs.zlib}/lib:$LD_LIBRARY_PATH
@@ -59,15 +59,12 @@
             ormolu = pkgs.ormolu;
             ghc = pkgs.haskell.compiler."ghc${ghc-version}";
             hls = ghc.haskell-language-server;
-            hls-call-hierarchy-plugin = ghc.hls-call-hierarchy-plugin;
             stack = pkgs.unison-stack;
             devShell = self.devShells."${system}".default;
           };
-
-          defaultPackage = self.packages."${system}".devShell;
         });
       topLevelAttrs = {
-        overlay = final: prev: {
+        overlays.default = final: prev: {
           unison-stack = prev.symlinkJoin {
             name = "stack";
             paths = [ final.stack ];
