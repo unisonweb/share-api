@@ -51,6 +51,7 @@ type API =
     :<|> ("support" :> Support.API)
     :<|> ("local" :> Local.API)
     :<|> ("health" :> HealthEndpoint)
+    :<|> ("version" :> VersionEndpoint)
     -- This path is deprecated, but is still in use by existing clients.
     :<|> ("sync" :> MaybeAuthenticatedSession :> Unison.Sync.API)
     :<|> ("ucm" :> "v1" :> "sync" :> MaybeAuthenticatedSession :> Unison.Sync.API)
@@ -74,4 +75,9 @@ type UserInfoEndpoint =
   MaybeAuthenticatedSession :> Get '[JSON] UserInfo
 
 type HealthEndpoint =
+  Get '[PlainText] Text
+
+-- | The git commit this server was built from (SHARE_COMMIT), to check what a
+-- deploy put live.
+type VersionEndpoint =
   Get '[PlainText] Text

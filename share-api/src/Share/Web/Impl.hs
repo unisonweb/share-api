@@ -69,6 +69,9 @@ userInfoEndpoint sess = do
 healthEndpoint :: WebApp Text
 healthEndpoint = pure "Healthy"
 
+versionEndpoint :: WebApp Text
+versionEndpoint = asks Env.commitHash
+
 server :: ServerT Web.API WebApp
 server =
   OAuth.serviceProviderServer
@@ -88,6 +91,7 @@ server =
     :<|> Support.server
     :<|> Local.server
     :<|> healthEndpoint
+    :<|> versionEndpoint
     :<|> Sync.server -- Deprecated path
     :<|> Sync.server
     :<|> HistoryComments.server
