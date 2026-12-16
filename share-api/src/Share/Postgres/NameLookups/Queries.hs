@@ -23,12 +23,15 @@ module Share.Postgres.NameLookups.Queries
     listNameLookupMounts,
     checkBranchHashNameLookupExists,
     deleteNameLookupsExceptFor,
+    markedDefinitions,
+    changedMarkers,
   )
 where
 
 import Control.Lens hiding (from)
 import Data.Foldable qualified as Foldable
 import Data.Generics.Product (HasField (..))
+import Data.Set qualified as Set
 import Data.Text qualified as Text
 import Hasql.Decoders qualified as Decoders
 import Hasql.Interpolate qualified as Hasql
@@ -36,6 +39,7 @@ import Share.Postgres
 import Share.Postgres qualified as PG
 import Share.Postgres.Cursors (PGCursor)
 import Share.Postgres.Cursors qualified as Cursors
+import Share.Postgres.Definitions.Types (pgComponentIndex)
 import Share.Postgres.IDs
 import Share.Postgres.NameLookups.Types
 import Share.Postgres.NamesPerspective.Queries qualified as NPQ
@@ -47,7 +51,10 @@ import U.Codebase.Referent (ConstructorType)
 import U.Codebase.Referent qualified as V2
 import Unison.Codebase.SqliteCodebase.Conversions qualified as Cv
 import Unison.Name (Name)
+import Unison.Name qualified as Name
+import Unison.NameSegment.Internal (NameSegment (..))
 import Unison.Reference (TypeReference, TypeReferenceId)
+import Unison.Reference qualified as Ref
 import Unison.Referent qualified as V1
 import Unison.Util.Monoid qualified as Monoid
 
@@ -556,3 +563,100 @@ ensureNameLookupForBranchId :: (QueryM m) => BranchHashId -> m NameLookupReceipt
 ensureNameLookupForBranchId branchHashId = PG.transactionSpan "ensureNameLookupForBranchId" mempty do
   UnsafeNameLookupReceipt
     <$ PG.execute_ [PG.sql| SELECT ensure_name_lookup(#{branchHashId}) |]
+
+-- Marks belong to the exact namespace and referent. Walking only requested
+-- paths avoids loading entire branches or applying a mark to an unrelated
+-- namespace containing the same definition. Names here are root-relative.
+markedDefinitions ::
+  (PG.QueryM m) =>
+  BranchHashId ->
+  [(Name, Ref.Reference)] ->
+  m (Set (Name, Ref.Reference), Set (Name, Ref.Reference))
+markedDefinitions root inputs
+  | null rows = pure (mempty, mempty)
+  | otherwise = do
+      marks <-
+        PG.queryListRows @(Int32, Bool)
+          [PG.sql|
+          WITH RECURSIVE
+          requested(ord, hash, idx) AS (SELECT * FROM ^{PG.toTable rows}),
+          segments(ord, pos, segment) AS (SELECT * FROM ^{PG.toTable segments}),
+          paths(ord, pos, ns) AS (
+            SELECT ord, 0::integer, #{root}::integer FROM requested
+            UNION ALL
+            SELECT p.ord, p.pos + 1, c.namespace_hash_id
+            FROM paths p
+            JOIN segments s ON (s.ord, s.pos) = (p.ord, p.pos)
+            JOIN text n ON n.text = s.segment
+            JOIN namespace_children child ON child.parent_namespace_hash_id = p.ns AND child.name_segment_id = n.id
+            JOIN causals c ON c.id = child.child_causal_id
+          ),
+          bindings AS (
+            SELECT p.ord, p.ns, n.id AS name_id, ch.id AS component, r.idx
+            FROM paths p
+            JOIN requested r USING (ord)
+            JOIN segments s ON (s.ord, s.pos) = (p.ord, p.pos)
+            JOIN text n ON n.text = s.segment
+            JOIN component_hashes ch ON ch.base32 = r.hash
+            WHERE NOT EXISTS (SELECT FROM segments more WHERE more.ord = p.ord AND more.pos = p.pos + 1)
+          )
+          SELECT b.ord, true FROM bindings b
+          JOIN terms t ON (t.component_hash_id, t.component_index) = (b.component, b.idx)
+          JOIN namespace_terms nt ON (nt.namespace_hash_id, nt.name_segment_id, nt.term_id) = (b.ns, b.name_id, t.id)
+          JOIN namespace_term_metadata m ON m.named_term = nt.id
+          JOIN text marker ON marker.id = m.metadata_builtin_id AND marker.text = 'Builtin.Given'
+          UNION ALL
+          SELECT b.ord, false FROM bindings b
+          JOIN types t ON (t.component_hash_id, t.component_index) = (b.component, b.idx)
+          JOIN namespace_types nt ON (nt.namespace_hash_id, nt.name_segment_id, nt.type_id) = (b.ns, b.name_id, t.id)
+          JOIN namespace_type_metadata m ON m.named_type = nt.id
+          JOIN text marker ON marker.id = m.metadata_builtin_id AND marker.text = 'Builtin.Class'
+        |]
+      let found = Set.fromList marks
+          selected term = Set.fromList [pair | (i, pair) <- indexed, Set.member (i, term) found]
+      pure (selected True, selected False)
+  where
+    indexed = zip [0 :: Int32 ..] inputs
+    rows = [(i, ComponentHash hash, pgComponentIndex pos) | (i, (_, Ref.DerivedId (Ref.Id hash pos))) <- indexed]
+    segments = [(i, j, part) | (i, (name, _)) <- indexed, let PathSegments parts = nameToPathSegments name, (j, part) <- zip [0 :: Int32 ..] parts]
+
+-- Definitions with unchanged references can change source syntax. Walk only
+-- common namespace paths whose hashes differ. New and removed names are
+-- already handled by the ordinary definition diff.
+changedMarkers :: (PG.QueryM m) => BranchHashId -> BranchHashId -> m (Set Name, Set Name)
+changedMarkers old new
+  | old == new = pure (mempty, mempty)
+  | otherwise = do
+      rows <-
+        PG.queryListRows @(Bool, Text, [Text])
+          [PG.sql|
+        WITH RECURSIVE paths(a,b,rev) AS (
+          SELECT #{old}::integer, #{new}::integer, ARRAY[]::text[]
+          UNION ALL
+          SELECT ac.namespace_hash_id, bc.namespace_hash_id, array_prepend(n.text, p.rev)
+          FROM paths p
+          JOIN namespace_children x ON x.parent_namespace_hash_id = p.a
+          JOIN namespace_children y ON y.parent_namespace_hash_id = p.b AND y.name_segment_id = x.name_segment_id
+          JOIN text n ON n.id = x.name_segment_id
+          JOIN causals ac ON ac.id = x.child_causal_id
+          JOIN causals bc ON bc.id = y.child_causal_id
+          WHERE ac.namespace_hash_id <> bc.namespace_hash_id AND (cardinality(p.rev) > 0 OR n.text <> 'lib')
+        )
+        SELECT true, n.text, p.rev FROM paths p
+        JOIN namespace_terms x ON x.namespace_hash_id = p.a
+        JOIN namespace_terms y ON y.namespace_hash_id = p.b AND (y.term_id,y.name_segment_id) = (x.term_id,x.name_segment_id)
+        JOIN text n ON n.id = x.name_segment_id
+        JOIN text mark ON mark.text = 'Builtin.Given'
+        WHERE EXISTS (SELECT FROM namespace_term_metadata WHERE named_term = x.id AND metadata_builtin_id = mark.id)
+           <> EXISTS (SELECT FROM namespace_term_metadata WHERE named_term = y.id AND metadata_builtin_id = mark.id)
+        UNION ALL
+        SELECT false, n.text, p.rev FROM paths p
+        JOIN namespace_types x ON x.namespace_hash_id = p.a
+        JOIN namespace_types y ON y.namespace_hash_id = p.b AND (y.type_id,y.name_segment_id) = (x.type_id,x.name_segment_id)
+        JOIN text n ON n.id = x.name_segment_id
+        JOIN text mark ON mark.text = 'Builtin.Class'
+        WHERE EXISTS (SELECT FROM namespace_type_metadata WHERE named_type = x.id AND metadata_builtin_id = mark.id)
+           <> EXISTS (SELECT FROM namespace_type_metadata WHERE named_type = y.id AND metadata_builtin_id = mark.id)
+      |]
+      let names term = Set.fromList [Name.fromReverseSegments (NameSegment <$> (n :| rev)) | (isTerm, n, rev) <- rows, isTerm == term]
+      pure (names True, names False)

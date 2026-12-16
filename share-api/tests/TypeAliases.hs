@@ -10,17 +10,21 @@
 -- Every fixture is rolled back, including on a failed assertion.
 module Main (main) where
 
-import Control.Lens (traversed)
+import Control.Lens (toListOf, traversed)
 import Control.Monad (forM_, unless, void)
 import Data.Bifunctor (bimap)
+import Data.Foldable (toList)
 import Data.Functor.Identity (runIdentity)
 import Data.Int (Int64)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as Text
 import Share.App qualified as App
 import Share.Backend qualified as Backend
+import Share.BackgroundJobs.Search.DefinitionSync qualified as Search
+import Share.BackgroundJobs.Search.DefinitionSync.Types (Arity (..), DefnSearchToken (..), OccurrenceKind (..))
 import Share.Codebase qualified as Codebase
 import Share.Codebase.CodeCache qualified as Cache
 import Share.Codebase.Types (CodebaseEnv (..))
@@ -28,27 +32,38 @@ import Share.Env qualified as Env
 import Share.IDs (UserId)
 import Share.NamespaceDiffs qualified as Diffs
 import Share.Postgres qualified as PG
-import Share.Postgres.IDs (BranchHashId)
+import Share.Postgres.Causal.Queries qualified as Causal
 import Share.Postgres.NameLookups.Queries qualified as Lookups
+import Share.Postgres.NamesPerspective.Ops qualified as NPOps
 import Share.Postgres.Sync.Queries qualified as Sync
 import Share.Utils.Postgres (RawLazyBytes (..))
 import System.Environment (lookupEnv)
+import U.Codebase.Branch qualified as Branch
+import U.Codebase.Decl qualified as Decl
+import U.Codebase.HashTags (BranchHash (..))
 import U.Codebase.Reference qualified as R2
+import U.Codebase.Referent qualified as Referent
+import U.Codebase.Sqlite.LocalIds qualified as LocalIds
+import U.Codebase.Sqlite.Queries qualified as Q
 import U.Codebase.Sqlite.Serialization qualified as Serialization
 import U.Codebase.TypeAlias qualified as Alias2
 import U.Util.Serialization (putBytes)
 import Unison.Builtin qualified as Builtin
 import Unison.Codebase.Editor.DisplayObject (DisplayObject (..))
 import Unison.Codebase.SqliteCodebase.Conversions qualified as Cv
+import Unison.FileParsers qualified as Files
 import Unison.Hash32 qualified as Hash32
+import Unison.Hashing.V2.Convert qualified as Hashing
 import Unison.LabeledDependency qualified as LD
 import Unison.Merge qualified as Merge
+import Unison.Merge.Diffblob qualified as Diffblob
 import Unison.Merge.TypeDefinition qualified as TD
-import Unison.Parser.Ann (Ann)
+import Unison.Parser.Ann (Ann (External))
 import Unison.Parsers qualified as Parsers
 import Unison.PrettyPrintEnv.Names qualified as PPE
 import Unison.PrettyPrintEnvDecl qualified as PPED
 import Unison.Reference qualified as Reference
+import Unison.Result qualified as Result
 import Unison.Server.Types (Suffixify (..))
 import Unison.Symbol (Symbol)
 import Unison.Sync.Common qualified as Common
@@ -56,8 +71,12 @@ import Unison.Sync.EntityValidation qualified as Validation
 import Unison.Sync.Types qualified as Wire
 import Unison.SyncV2.Types qualified as SyncV2
 import Unison.Syntax.Name qualified as Name
+import Unison.Syntax.NameSegment qualified as Segment
 import Unison.Syntax.Parser qualified as Parser
+import Unison.Term qualified as Term
+import Unison.Type qualified as Type
 import Unison.TypeAlias qualified as Alias
+import Unison.UnconflictedLocalDefnsView qualified
 import Unison.UnisonFile qualified as UF
 import Unison.UnisonFile.Names qualified as UF
 import Unison.Util.AnnotatedText (AnnotatedText (..), Segment (..))
@@ -68,21 +87,29 @@ main :: IO ()
 main = do
   deployment <- lookupEnv "SHARE_DEPLOYMENT"
   unless (deployment == Just "local") $ fail "Type-alias integration tests require SHARE_DEPLOYMENT=local"
-  let parsing = Parser.ParsingEnv mempty (const (pure Nothing)) Builtin.names Nothing mempty
+  let parsing = Parser.ParsingEnv mempty (const (pure Nothing)) Builtin.names Nothing mempty False
       parsed = runIdentity (Parsers.parseFile "aliases.u" "type alias Count = Nat\ntype alias Outer = Count\ntype alias Box a = [a]\ntype alias Convert = Boolean -> Nat" parsing) :: Either (Parser.Err Symbol) (UF.UnisonFile Symbol Ann)
   file <- either (fail . show) pure parsed
+  let implicitParsing = parsing {Parser.allowImplicitSyntax = True}
+      source = "type alias Callback = Boolean => Nat -> Nat\ntype alias AliasCallback = Callback\nstructural class Counter = { value : Nat }\ngiven counter : Counter = Counter.Counter 17\npicked : Nat\npicked = Counter.value"
+      parsedClass = runIdentity (Parsers.parseFile "counter.u" source implicitParsing) :: Either (Parser.Err Symbol) (UF.UnisonFile Symbol Ann)
+  classFile <- either (fail . show) pure parsedClass
+  let tcEnv = runIdentity (Files.computeTypecheckingEnvironment (Files.ShouldUseTndr'Yes implicitParsing) [] (const (pure Builtin.typeLookup)) classFile)
+  checked <- case Files.synthesizeFileWithGivens tcEnv [] classFile of
+    Result.Result _ (Just result) -> pure result
+    _ -> fail "failed to check the dictionary fixture"
   Env.withEnv \env -> do
-    result <- App.runAppM env (PG.tryRunTransaction (checkAliases file))
+    result <- App.runAppM env (PG.tryRunTransaction (checkAliases file checked))
     case result of
-      Left "passed" -> putStrLn "Type alias storage, sync, ownership, and rendering tests passed (fixtures rolled back)."
+      Left "passed" -> putStrLn "Alias and implicit arrow storage, sync, rendering, search and diff tests passed (fixtures rolled back)."
       Left failure -> fail failure
       Right () -> fail "Test transaction unexpectedly committed"
 
 check :: String -> Bool -> PG.Transaction String ()
 check message condition = unless condition (PG.rollback message)
 
-checkAliases :: UF.UnisonFile Symbol Ann -> PG.Transaction String ()
-checkAliases file = do
+checkAliases :: UF.UnisonFile Symbol Ann -> UF.TypecheckedUnisonFile Symbol Ann -> PG.Transaction String ()
+checkAliases file checked = do
   owner <- newUser "alias-test-owner"
   stranger <- newUser "alias-test-stranger"
   let codebase = CodebaseEnv owner
@@ -162,8 +189,74 @@ checkAliases file = do
   check "aliases acquired constructors" (constructors == 0)
   -- Diff two versions of the same name using the production name lookup,
   -- coherency check, hydration, and syntactic hashing paths.
-  old <- namespaceFor "a" owner countHash
-  new <- namespaceFor "b" stranger (hashOf (fst convert))
+  let resultType = Type.arrow External (Type.nat External) (Type.nat External)
+      explicit = Type.arrow External (Type.boolean External) resultType
+      implicit = Type.implicitArrow External (Type.boolean External) resultType
+      (tokens, arity) = Search.typeSigTokens implicit
+      upload env user typ = do
+        let (ref, entity) = wireFunction typ
+            hash = hashOf ref
+        check "term upload failed validation" (isNothing (Validation.validateEntity hash entity))
+        Sync.saveTempEntities env [(hash, entity)]
+        flush env hash
+        downloaded <- Sync.expectEntity env hash
+        check "downloaded term failed validation" (isNothing (Validation.validateEntity hash downloaded))
+        checkSerialized user hash downloaded
+        loaded <- Codebase.loadV1TermAndTypeByRefIdsOf env id ref
+        check "arrow changed during storage" (fmap snd loaded == Just typ)
+        pure ref
+  check "implicit premise increased the visible arity" (arity == Arity 1 && snd (Search.typeSigTokens explicit) == Arity 2)
+  check "constraint not searchable" (Set.member (TypeMentionToken Type.booleanRef (Count 1)) tokens)
+  check "constraint indexed as a result" (Set.notMember (TypeMentionToken Type.booleanRef ReturnPosition) tokens)
+  check "actual result not indexed" (Set.member (TypeMentionToken Type.natRef ReturnPosition) tokens)
+  let AnnotatedText signature = Backend.formatSuffixedType pped 80 implicit
+  check "implicit signature rendered incorrectly" (foldMap segment signature == "Boolean => Nat -> Nat")
+  explicitRef <- upload codebase owner explicit
+  implicitRef <- upload other stranger implicit
+  check "explicit and implicit arrows hash identically" (explicitRef /= implicitRef)
+  hidden <- Codebase.loadV1TermAndTypeByRefIdsOf codebase id implicitRef
+  check "implicit definition leaked across owners" (isNothing hidden)
+  -- Test markers separately so they cannot account for the arrow-only diff.
+  let termName = Segment.unsafeParseText "choose"
+      typeName = Segment.unsafeParseText "Measure"
+      namespaceFor env termRef typeRef givenMarks classMarks =
+        Causal.saveV2BranchShallow env $
+          Branch.Branch
+            (Map.singleton termName (Map.singleton (Referent.Ref (Reference.fromId termRef)) (pure (Branch.MdValues givenMarks))))
+            (Map.singleton typeName (Map.singleton (Reference.fromId typeRef) (pure (Branch.MdValues classMarks))))
+            mempty
+            mempty
+      given = Set.singleton (Reference.Builtin "Builtin.Given")
+      klass = Set.singleton (Reference.Builtin "Builtin.Class")
+  (old, _) <- namespaceFor codebase explicitRef (fst count) mempty mempty
+  (new, unmarkedHash) <- namespaceFor other implicitRef (fst convert) mempty mempty
+  (marked, markedHash@(BranchHash h)) <- namespaceFor other implicitRef (fst convert) given klass
+  check "markers did not affect namespace identity" (markedHash /= unmarkedHash && marked /= new)
+  markedBranch <- Causal.expectNamespace marked
+  termMarks <- (Branch.terms markedBranch Map.! termName) Map.! Referent.Ref (Reference.fromId implicitRef)
+  typeMarks <- (Branch.types markedBranch Map.! typeName) Map.! Reference.fromId (fst convert)
+  check "namespace lost the given marker" (termMarks == Branch.MdValues given)
+  check "namespace lost the class marker" (typeMarks == Branch.MdValues klass)
+  namespace <- Sync.expectEntity other (Hash32.fromHash h)
+  check "marked namespace failed sync validation" (isNothing (Validation.validateEntity (Hash32.fromHash h) namespace))
+  let expectedMarks = (Set.singleton (Name.unsafeParseText "choose"), Set.singleton (Name.unsafeParseText "Measure"))
+  markerDiff <- Lookups.changedMarkers new marked
+  check "marker additions missing from diff" (markerDiff == expectedMarks)
+  removal <- Lookups.changedMarkers marked new
+  check "marker removals missing from diff" (removal == expectedMarks)
+  replaced <- Lookups.changedMarkers old marked
+  check "reference changes duplicated as marker edits" (replaced == mempty)
+  let markerRoots = Merge.TwoOrThreeWay (Just new) new marked
+  markerReceipts <- traverse Lookups.ensureNameLookupForBranchId markerRoots
+  markerResult <- PG.catchTransaction $
+    Cache.withCodeCache other \cache ->
+      Diffs.computeThreeWayNamespaceDiff (Merge.TwoWay other other) cache cache markerRoots markerReceipts
+  case markerResult of
+    Left _ -> PG.rollback "marker-only namespace diff failed"
+    Right d -> do
+      let tree = Diffs.makeNamespaceDiffTree markerDiff d.defns.lca.defns d.diffsFromLCA.bob d.propagatedUpdates.bob d.simpleRenames.bob
+      check "given missing from rendered diff tree" (toListOf Diffs.namespaceTreeDiffTermDiffs_ tree == [Name.unsafeParseText "choose"])
+      check "class missing from rendered diff tree" (toListOf Diffs.namespaceTreeDiffTypeDiffs_ tree == [Name.unsafeParseText "Measure"])
   let roots = Merge.TwoOrThreeWay (Just old) old new
   receipts <- traverse Lookups.ensureNameLookupForBranchId roots
   result <- PG.catchTransaction $
@@ -172,31 +265,75 @@ checkAliases file = do
         Diffs.computeThreeWayNamespaceDiff (Merge.TwoWay codebase other) alice bob roots receipts
   case result of
     Left _ -> PG.rollback "alias namespace diff failed"
-    Right diff -> check "alias change missing from namespace diff" (Map.member (Name.unsafeParseText "Measure") (Defns.types diff.diffsFromLCA.bob))
+    Right diff -> do
+      check "alias change missing from namespace diff" (Map.member (Name.unsafeParseText "Measure") (Defns.types diff.diffsFromLCA.bob))
+      check "arrow-only change missing from namespace diff" (Map.member (Name.unsafeParseText "choose") (Defns.terms diff.diffsFromLCA.bob))
+      fast <-
+        Diffblob.makeFastForwardDiffblob
+          (const (pure diff.hydratedNarrowedDefns))
+          (const (pure (Merge.Updated names names)))
+          (Merge.Updated diff.defns.alice diff.defns.bob)
+          diff.libdeps
+          (Merge.Updated diff.declNameLookups.alice diff.declNameLookups.bob)
+      check "arrow-only change classified as propagation on fast-forward" (Map.member (Name.unsafeParseText "choose") (Defns.terms fast.diffsFromLCA.bob))
+  -- The class declaration references only itself and the builtin Nat.
+  let (classId@(Reference.Id classHash _), classDecl) = UF.dataDeclarationsId' checked Map.! Var.named "Counter"
+      classRef = Reference.fromId classId
+      rawDecl = Cv.decl1to2 classHash (Right classDecl)
+      localDecl = Decl.rmap (bimap (\name -> if name == "Nat" then 0 else error "unexpected builtin") (fmap (const (error "unexpected dependency")))) rawDecl
+      classEntity = Wire.DC (Wire.DeclComponent [(Wire.LocalIds ["Nat"] [], putBytes Serialization.putDeclElement localDecl)])
+      classNames = UF.typecheckedToNames checked <> Builtin.names
+      sourceEnv = PPED.makePPED (PPE.namer classNames) (PPE.suffixifyByHash classNames)
+      uploadOne ref entity = do
+        let hash = hashOf ref
+        check "invalid dictionary fixture" (isNothing (Validation.validateEntity hash entity))
+        Sync.saveTempEntities other [(hash, entity)]
+        flush other hash
+      uploadBinding key = do
+        let (_, rid, _, body, ty) = UF.hashTermsId checked Map.! Var.named key
+        uploadOne rid (wireTerm rid body ty)
+        pure (Reference.fromId rid)
+  let callback = UF.typeAliasesId' checked Map.! Var.named "Callback"
+      nestedCallback = UF.typeAliasesId' checked Map.! Var.named "AliasCallback"
+      (callbackId, callbackEntity) = wireFunction (Type.ref External (Reference.fromId (fst nestedCallback)))
+  forM_ [callback, nestedCallback] $ \(rid, a) -> uploadOne rid (wireAlias a)
+  uploadOne callbackId callbackEntity
+  uploadOne classId classEntity
+  _ <- uploadBinding "Counter.value"
+  dictionaryRef <- uploadBinding "counter"
+  pickedRef <- uploadBinding "picked"
+  let termMapping n ref marks = (Segment.unsafeParseText n, Map.singleton (Referent.Ref ref) (pure (Branch.MdValues marks)))
+      sourceBranch =
+        Branch.Branch
+          (Map.fromList [termMapping "counter" dictionaryRef given, termMapping "picked" pickedRef mempty])
+          (Map.singleton (Segment.unsafeParseText "Counter") (Map.singleton classRef (pure (Branch.MdValues klass))))
+          mempty
+          mempty
+  (sourceRoot, _) <- Causal.saveV2BranchShallow other sourceBranch
+  np <- NPOps.namesPerspectiveForRoot sourceRoot
+  let counterName = Name.unsafeParseText "counter"
+      pickedName = Name.unsafeParseText "picked"
+      className = Name.unsafeParseText "Counter"
+  scoped <- Lookups.markedDefinitions sourceRoot [(counterName, dictionaryRef), (counterName, pickedRef), (pickedName, dictionaryRef), (className, classRef)]
+  check "a marker escaped its exact name/reference pair" (scoped == (Set.singleton (counterName, dictionaryRef), Set.singleton (className, classRef)))
+  Cache.withCodeCache other \cache -> do
+    termInputs <- Backend.displayTermsOf cache traversed [dictionaryRef, pickedRef]
+    results <- Backend.renderTerms cache np (Suffixify False) 80 sourceEnv (zip3 [Just counterName, Just pickedName] [dictionaryRef, pickedRef] termInputs)
+    let linesOf = map (maybe "" id . rendered) results
+    case linesOf of
+      [dictionary, call] -> do
+        check ("missing given in " <> show dictionary) ("given counter" `Text.isInfixOf` dictionary)
+        check ("lost dictionary call in " <> show call) ("give " `Text.isInfixOf` call && "counter" `Text.isInfixOf` call)
+      _ -> PG.rollback "wrong number of displayed terms"
+    let callbackRef = Reference.fromId callbackId
+    callbackInput <- Backend.displayTermsOf cache id callbackRef
+    callbacks <- Backend.renderTerms cache np (Suffixify False) 80 sourceEnv [(Nothing, callbackRef, callbackInput)]
+    check ("implicit binder lost under alias " <> show (map rendered callbacks)) (any (maybe False (Text.isInfixOf "give ") . rendered) callbacks)
+    displayClass <- Backend.displayTypesOf cache id classRef
+    classes <- Backend.renderTypes np (Suffixify False) 80 sourceEnv (const (pure sourceEnv)) [(Just className, classRef, displayClass)]
+    check ("missing class marker or getter in " <> show (map rendered classes)) (any (maybe False (\t -> "class Counter" `Text.isInfixOf` t && "value" `Text.isInfixOf` t) . rendered) classes)
   PG.rollback "passed"
   where
-    namespaceFor :: Text -> UserId -> Hash32.Hash32 -> PG.Transaction String BranchHashId
-    namespaceFor seed owner hash = do
-      root <-
-        PG.queryExpect1Col @BranchHashId
-          [PG.sql|
-        INSERT INTO branch_hashes(base32) VALUES (repeat(#{seed}, 52)) RETURNING id
-      |]
-      PG.execute_
-        [PG.sql|
-        INSERT INTO namespaces(namespace_hash_id, contained_terms, deep_contained_terms, contained_types, deep_contained_types, contained_constructors, deep_contained_constructors)
-        VALUES (#{root}, 0, 0, 1, 1, 0, 0)
-      |]
-      PG.execute_ [PG.sql| INSERT INTO namespace_ownership(namespace_hash_id, user_id) VALUES (#{root}, #{owner}) |]
-      PG.execute_ [PG.sql| INSERT INTO text(text) VALUES ('Measure') ON CONFLICT DO NOTHING |]
-      PG.execute_
-        [PG.sql|
-        INSERT INTO namespace_types(namespace_hash_id, name_segment_id, type_id)
-          SELECT #{root}, name.id, t.id FROM types t
-          JOIN component_hashes ch ON t.component_hash_id = ch.id
-          CROSS JOIN text name WHERE name.text = 'Measure' AND ch.base32 = #{hash}
-      |]
-      pure root
     checkSerialized owner hash entity = do
       stored <-
         PG.queryExpect1Col @Bool
@@ -218,11 +355,28 @@ checkAliases file = do
     |]
     flush codebase hash =
       Sync.tryPopFlushableTempEntity codebase hash >>= \case
-        Nothing -> PG.rollback "expected a flushable typed alias"
+        Nothing -> PG.rollback "expected a flushable entity"
         Just (actualHash, entity) -> void (Sync.saveTempEntityInMain codebase actualHash entity)
     rendered = \case
       UserObject (AnnotatedText segments) -> Just (foldMap segment segments)
       _ -> Nothing
+
+-- Hold the body fixed so only the arrow changes between the two namespaces.
+wireFunction :: Type.Type Symbol Ann -> (Reference.Id, Wire.Entity Text Hash32.Hash32 Hash32.Hash32)
+wireFunction typ =
+  let name = Var.named "choose" :: Symbol
+      x = Var.named "x"
+      body = Term.lam External (External, Var.named "dictionary") (Term.lam External (External, x) (Term.var External x))
+      hashed = Hashing.crashOnHashingWarning (Hashing.hashTermComponents (Map.singleton name (body, typ, ())))
+      (ref, _, _, _) = hashed Map.! name
+   in (ref, wireTerm ref body typ)
+
+wireTerm :: Reference.Id -> Term.Term Symbol Ann -> Type.Type Symbol Ann -> Wire.Entity Text Hash32.Hash32 Hash32.Hash32
+wireTerm (Reference.Id h _) body typ =
+  case runIdentity (Q.c2xTerm pure (pure . Hash32.fromHash) (Cv.term1to2 h body) (Just (Cv.ttype1to2 typ))) of
+    (LocalIds.LocalIds texts hashes, tm, Just ty) ->
+      Wire.TC (Wire.TermComponent [(Wire.LocalIds (toList texts) (toList hashes), putBytes Serialization.putTermAndType (tm, ty))])
+    _ -> error "missing type in term fixture"
 
 hashOf :: Reference.Id -> Hash32.Hash32
 hashOf (Reference.Id hash _) = Hash32.fromHash hash

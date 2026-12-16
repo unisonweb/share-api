@@ -1,7 +1,7 @@
 {-# LANGUAGE DataKinds #-}
 
 -- | This module provides the background worker which syncs definitions
-module Share.BackgroundJobs.Search.DefinitionSync (worker) where
+module Share.BackgroundJobs.Search.DefinitionSync (worker, typeSigTokens) where
 
 import Control.Lens
 import Data.Either (isRight)
@@ -351,6 +351,12 @@ typeSigTokens typ =
             aTokens <- a <&> \(toks, _arity) -> MonMap.map (\(occ, _) -> (occ, Any False)) toks
             (bTokens, arity) <- b
             pure $ (aTokens <> bTokens, arity + 1)
+          -- A constraint is searchable, but callers do not supply a visible
+          -- argument. Ignore nested premise arity and return-position flags.
+          Type.ImplicitArrow premise result -> do
+            premiseTokens <- MonMap.map (\(occ, _) -> (occ, Any False)) . fst <$> premise
+            (resultTokens, arity) <- result
+            pure (premiseTokens <> resultTokens, arity)
           Type.Ann a _kind -> a
           -- At the moment we don't handle higher kinded type applications differently than regular
           -- type mentions.

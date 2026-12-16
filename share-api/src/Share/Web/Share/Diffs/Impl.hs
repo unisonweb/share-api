@@ -23,7 +23,7 @@ import Share.Postgres.Causal.Queries qualified as CausalQ
 import Share.Postgres.Contributions.Queries qualified as ContributionQ
 import Share.Postgres.Hashes.Queries qualified as HashQ
 import Share.Postgres.IDs (BranchHash, BranchHashId, CausalId)
-import Share.Postgres.NameLookups.Queries (NameSearchScope (TransitiveDependencies))
+import Share.Postgres.NameLookups.Queries (NameSearchScope (TransitiveDependencies), changedMarkers)
 import Share.Postgres.NameLookups.Types (NameLookupReceipt)
 import Share.Postgres.NamesPerspective.Ops qualified as NLOps
 import Share.Postgres.NamesPerspective.Types (NamesPerspective (..))
@@ -118,9 +118,11 @@ tryComputeCausalDiff !_authZReceipt (oldCodebase, oldRuntime, oldCausalId) (newC
   --
   -- We start focusing only on Bob here, the contributor, even though Alice could have a diff as well of course (since
   -- the LCA is arbitrarily behind Alice).
+  markerChanges <- maybe (pure mempty) (\lca -> changedMarkers lca newBranchHashId) maybeLcaBranchHashId
   let defns0 :: GNamespaceTreeDiff NameSegment Referent TypeReference Name Name Name Name
       defns0 =
         NamespaceDiffs.makeNamespaceDiffTree
+          markerChanges
           diffblob.defns.lca.defns
           diffblob.diffsFromLCA.bob
           diffblob.propagatedUpdates.bob

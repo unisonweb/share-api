@@ -375,20 +375,28 @@ hydrateTypesOf codebase trav =
 -- We start focusing only on Bob here, the contributor, even though Alice could have a diff as well of course (since
 -- the LCA is arbitrarily behind Alice).
 makeNamespaceDiffTree ::
+  (Set Name, Set Name) ->
   Defns (BiMultimap Referent Name) (BiMultimap TypeReference Name) ->
   DefnsF3 (Map Name) Merge.DiffOp Synhashed Referent TypeReference ->
   DefnsF (Map Name) (Merge.Updated Referent) (Merge.Updated TypeReference) ->
   Defns Merge.SimpleRenames Merge.SimpleRenames ->
   GNamespaceTreeDiff NameSegment Referent TypeReference Name Name Name Name
-makeNamespaceDiffTree lcaDefns diffFromLca propagatedUpdates simpleRenames =
+makeNamespaceDiffTree (givenChanges, classChanges) lcaDefns diffFromLca propagatedUpdates simpleRenames =
   ( Defns.zipDefnsWith3 f f lcaDefns simpleRenames diffFromLca
       <> bimap g g propagatedUpdates
+      <> Defns (marked givenChanges lcaDefns.terms diffFromLca.terms) (marked classChanges lcaDefns.types diffFromLca.types)
   )
     -- Convert definition diffs to two uncompressed trees of diffs (one for terms, one for types)
     & bimap definitionDiffsToTree definitionDiffsToTree
     -- Align terms and types trees into one tree (still uncompressed)
     & alignDefnsWith combineTermsAndTypes
   where
+    -- Keep metadata-only updates out of the content merge algorithm.
+    marked :: (Ord ref) => Set Name -> BiMultimap ref Name -> Map Name op -> DefinitionDiffs Name ref
+    marked changed refs diff =
+      let same = Map.restrictKeys (BiMultimap.range refs) changed `Map.difference` diff
+       in mempty {updated = Map.map (\ref -> (ref, ref)) same}
+
     f :: (Ord ref) => BiMultimap ref Name -> Merge.SimpleRenames -> Map Name (Merge.DiffOp (Synhashed ref)) -> DefinitionDiffs Name ref
     f lca renames =
       Map.toList >>> foldMap \(name, op) ->
