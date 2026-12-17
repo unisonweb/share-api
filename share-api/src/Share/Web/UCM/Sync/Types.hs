@@ -34,6 +34,7 @@ entityKind = \case
   Share.ND _ -> error "entityKind: Unsupported Entity Kind: NamespaceDiff"
   Share.TC _ -> SyncV2.TermEntity
   Share.DC _ -> SyncV2.TypeEntity
+  Share.TAC _ -> SyncV2.TypeEntity
   Share.P _ -> SyncV2.PatchEntity
   Share.PD _ -> error "entityKind: Unsupported Entity Kind: PatchDiff"
 

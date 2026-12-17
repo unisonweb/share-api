@@ -52,6 +52,7 @@ import Unison.ConstructorType qualified as CT
 import Unison.DataDeclaration qualified as DD
 import Unison.HashQualifiedPrime qualified as HQ'
 import Unison.LabeledDependency qualified as LD
+import Unison.Merge.TypeDefinition qualified as TD
 import Unison.Name (Name)
 import Unison.Name qualified as Name
 import Unison.NameSegment (libSegment)
@@ -64,6 +65,7 @@ import Unison.Server.Share.DefinitionSummary.Types qualified as Summary
 import Unison.Server.Types qualified as Server.Types
 import Unison.ShortHash (ShortHash)
 import Unison.Type qualified as Type
+import Unison.TypeAlias qualified as TypeAlias
 import Unison.Util.Monoid qualified as Monoid
 import Unison.Util.Recursion qualified as Rec
 import Unison.Util.Set qualified as Set
@@ -208,8 +210,7 @@ syncTerms codebase namesPerspective rootBranchHashId termsCursor = do
                 -- Most lib names are already filtered out by using the name lookup; but sometimes
                 -- when libs aren't at the project root some can slip through, so we remove them.
                 & V.filter
-                  ( \(fqn, _) -> not (libSegment `elem` (NEL.toList $ Name.reverseSegments fqn))
-                  )
+                  (\(fqn, _) -> not (libSegment `elem` (NEL.toList $ Name.reverseSegments fqn)))
 
         let (fqns, refs) = V.unzip nonLibTerms
         mayTypes <- Codebase.loadTypesOfReferentsOf codebase traversed refs
@@ -395,8 +396,7 @@ syncTypes codebase codeCache namesPerspective rootBranchHashId typesCursor = do
             -- Most lib names are already filtered out by using the name lookup; but sometimes
             -- when libs aren't at the project root some can slip through, so we remove them.
             & V.filter
-              ( \(fqn, _) -> not (libSegment `elem` (NEL.toList $ Name.reverseSegments fqn))
-              )
+              (\(fqn, _) -> not (libSegment `elem` (NEL.toList $ Name.reverseSegments fqn)))
     let (fqns, refs) = V.unzip nonLibTypes
     let partitioned :: V.Vector (Either ([DefnIndexingFailure], Set (DefnSearchToken TypeReference), Arity) (Reference.Id, Reference.Id))
         partitioned =
@@ -404,11 +404,12 @@ syncTypes codebase codeCache namesPerspective rootBranchHashId typesCursor = do
             Reference.Builtin _ -> Left (mempty, mempty, Arity 0)
             Reference.DerivedId refId -> Right (refId, refId)
     (errs, declTokens :: (V.Vector (Set (DefnSearchToken typeRef0))), arities :: V.Vector Arity) <- do
-      Codebase.loadV1TypeDeclarationsByRefIdsOf codebase (traverse . _Right . _2) partitioned
+      Codebase.loadV1TypeDefinitionsByRefIdsOf codebase (traverse . _Right . _2) partitioned
         <&> itraversed <. _Right
           %@~ ( \i ->
                   \case
-                    (refId, Just decl) -> ([], tokensForDecl refId decl, Arity . fromIntegral . length . DD.bound $ DD.asDataDecl decl)
+                    (refId, Just (TD.Declaration decl)) -> ([], tokensForDecl refId decl, Arity . fromIntegral . length . DD.bound $ DD.asDataDecl decl)
+                    (_, Just (TD.Alias alias)) -> ([], Set.singleton (TypeTagToken Server.Types.Data), Arity (fromIntegral (TypeAlias.arity alias)))
                     (refId, Nothing) -> ([(NoDeclForType (fqns V.! i) $ Reference.DerivedId refId)], mempty, Arity 0)
               )
         <&> fmap (either id id)

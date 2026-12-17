@@ -18,23 +18,24 @@ module Share.Backend
     Backend.bestNameForType,
     Backend.termsToSyntax,
     Backend.termsToSyntaxOf,
-    Backend.typesToSyntax,
-    Backend.typesToSyntaxOf,
-    Backend.definitionResultsDependencies,
-    Backend.DefinitionResults (..),
+    typesToSyntax,
+    typesToSyntaxOf,
+    definitionResultsDependencies,
+    DefinitionResults (..),
     Backend.IncludeCycles (..),
     Backend.findDocInBranch,
     Backend.ShallowListEntry (..),
     Backend.termEntryToNamedTerm,
     Backend.typeEntryToNamedType,
     Backend.formatSuffixedType,
-    Backend.typeToSyntaxHeader,
+    typeToSyntaxHeader,
     Backend.mungeSyntaxText,
     Backend.FoundRef (..),
   )
 where
 
 import Control.Lens hiding ((??))
+import Data.Bifoldable (bifoldMap)
 import Data.List (unzip4, zipWith4, zipWith5)
 import Data.List qualified as List
 import Data.Map qualified as Map
@@ -60,10 +61,14 @@ import Unison.Builtin.Decls qualified as Decls
 import Unison.Codebase.Editor.DisplayObject
 import Unison.Codebase.Editor.DisplayObject qualified as DisplayObject
 import Unison.Codebase.Runtime qualified as Rt
+import Unison.Codebase.Runtime.Profile (ProfileSpec (..))
 import Unison.Codebase.SqliteCodebase.Conversions qualified as Cv
 import Unison.ConstructorType qualified as CT
 import Unison.DataDeclaration qualified as DD
+import Unison.HashQualified qualified as HQ
 import Unison.Hashing.V2.Convert qualified as Hashing
+import Unison.LabeledDependency qualified as LD
+import Unison.Merge.TypeDefinition qualified as TD
 import Unison.Name qualified as Name
 import Unison.NameSegment.Internal (NameSegment (..))
 import Unison.Parser.Ann (Ann)
@@ -81,6 +86,8 @@ import Unison.ShortHash qualified as SH
 import Unison.Symbol (Symbol)
 import Unison.Syntax.DeclPrinter qualified as DeclPrinter
 import Unison.Syntax.HashQualifiedPrime qualified as HQ' (toText)
+import Unison.Syntax.NamePrinter (SyntaxText)
+import Unison.Syntax.NamePrinter qualified as NP
 import Unison.Term qualified as Term
 import Unison.Term qualified as V1
 import Unison.Term qualified as V1Term
@@ -93,7 +100,43 @@ import Unison.Util.Pretty (Width)
 import Unison.Util.Pretty qualified as Pretty
 import Unison.Util.SyntaxText qualified as UST
 import Unison.Var (Var)
-import Unison.Codebase.Runtime.Profile (ProfileSpec (..))
+
+-- Type slots may hold declarations or persistent aliases.
+data DefinitionResults = DefinitionResults
+  { termResults :: Map Reference (DisplayObject (Type Symbol Ann) (V1.Term Symbol Ann)),
+    typeResults :: Map Reference (DisplayObject () (TD.TypeDefinition Symbol Ann)),
+    noResults :: [HQ.HashQualified Name.Name]
+  }
+
+definitionResultsDependencies :: DefinitionResults -> Set LD.LabeledDependency
+definitionResultsDependencies DefinitionResults {termResults, typeResults} =
+  Set.fromList (map LD.TermReference (Map.keys termResults) <> map LD.TypeReference (Map.keys typeResults))
+    <> foldMap (bifoldMap Type.labeledDependencies Term.labeledDependencies) termResults
+    <> Map.foldMapWithKey (\ref -> foldMap (TD.labeledDependencies ref)) typeResults
+
+typesToSyntaxOf :: Suffixify -> Width -> PPED.PrettyPrintEnvDecl -> Traversal s t (TypeReference, DisplayObject () (TD.TypeDefinition Symbol Ann)) (TypeReference, DisplayObject SyntaxText SyntaxText) -> s -> t
+typesToSyntaxOf suff width pped trav = over trav (\(ref, obj) -> (ref, typeToSyntax suff width pped ref obj))
+
+typesToSyntax :: Suffixify -> Width -> PPED.PrettyPrintEnvDecl -> [(TypeReference, DisplayObject () (TD.TypeDefinition Symbol Ann))] -> [(TypeReference, DisplayObject SyntaxText SyntaxText)]
+typesToSyntax suff width pped = typesToSyntaxOf suff width pped traversed
+
+typeToSyntax :: Suffixify -> Width -> PPED.PrettyPrintEnvDecl -> TypeReference -> DisplayObject () (TD.TypeDefinition Symbol Ann) -> DisplayObject SyntaxText SyntaxText
+typeToSyntax suff width pped ref = \case
+  UserObject (TD.Alias alias) -> Backend.typeAliasToSyntax suff width pped ref (UserObject alias)
+  UserObject (TD.Declaration decl) -> Backend.typeToSyntax suff width pped ref (UserObject decl)
+  BuiltinObject () -> BuiltinObject (Pretty.render 0 (NP.styleHashQualified id name))
+  MissingObject hash -> MissingObject hash
+  where
+    name = PPE.typeName (if suffixified suff then PPED.suffixifiedPPE pped else PPED.unsuffixifiedPPE pped) ref
+
+typeToSyntaxHeader :: Width -> HQ.HashQualified Name.Name -> DisplayObject () (TD.TypeDefinition Symbol Ann) -> DisplayObject SyntaxText SyntaxText
+typeToSyntaxHeader width name =
+  bimap
+    (\() -> Pretty.render 0 (NP.styleHashQualified id name))
+    ( Pretty.render width . \case
+        TD.Declaration decl -> DeclPrinter.prettyDeclHeader DeclPrinter.RenderUniqueTypeGuids'No name decl
+        TD.Alias alias -> DeclPrinter.prettyTypeAliasHeader name alias
+    )
 
 mkTypeDefinitionsOf ::
   (QueryM m) =>
@@ -278,7 +321,7 @@ displayTermsOf codeCache trav s =
             Left obj -> obj
         & pure
 
-displayTypesOf :: (QueryM m) => CodeCache scope -> Traversal s t TypeReference (DisplayObject () (DD.Decl Symbol Ann)) -> s -> m t
+displayTypesOf :: (QueryM m) => CodeCache scope -> Traversal s t TypeReference (DisplayObject () (TD.TypeDefinition Symbol Ann)) -> s -> m t
 displayTypesOf codeCache trav s =
   s
     & asListOf trav %%~ \refs -> do
@@ -286,7 +329,7 @@ displayTypesOf codeCache trav s =
             refs <&> \case
               Reference.Builtin _ -> Left (BuiltinObject ())
               Reference.DerivedId rid -> Right rid
-      CC.expectTypeDeclsByRefIdsOf codeCache (traversed . _Right) partitionedRefs
+      CC.expectTypeDefinitionsByRefIdsOf codeCache (traversed . _Right) partitionedRefs
         <&> fmap \case
           Left obj -> obj
           Right decl -> (UserObject decl)
@@ -392,12 +435,17 @@ typeDeclHeader ::
   m (DisplayObject Syntax.SyntaxText Syntax.SyntaxText)
 typeDeclHeader codebase ppe r = case Reference.toId r of
   Just rid ->
-    Codebase.loadV1TypeDeclarationsByRefIdsOf codebase id rid <&> \case
+    Codebase.loadV1TypeDefinitionsByRefIdsOf codebase id rid <&> \case
       Nothing -> DisplayObject.MissingObject (Reference.toShortHash r)
-      Just decl ->
+      Just definition ->
         DisplayObject.UserObject $
           Syntax.convertElement
-            <$> Pretty.render defaultWidth (DeclPrinter.prettyDeclHeader DeclPrinter.RenderUniqueTypeGuids'No name decl)
+            <$> Pretty.render
+              defaultWidth
+              ( case definition of
+                  TD.Declaration decl -> DeclPrinter.prettyDeclHeader DeclPrinter.RenderUniqueTypeGuids'No name decl
+                  TD.Alias alias -> DeclPrinter.prettyTypeAliasHeader name alias
+              )
   Nothing ->
     pure (DisplayObject.BuiltinObject (Backend.formatTypeName ppe r))
   where

@@ -5,6 +5,7 @@ module Share.Postgres.Serialization
     encodeTermAndType,
     decodeTermComponentElementType,
     decodeDecl,
+    decodeTypeAlias,
     encodeDecl,
     encodeEvalResult,
     decodeEvalResult,
@@ -18,11 +19,11 @@ where
 
 import Data.Bytes.Get (runGetS)
 import Data.Text qualified as Text
+import Servant (err500)
 import Share.Prelude
 import Share.Utils.Logging
 import Share.Utils.Logging qualified as Logging
 import Share.Web.Errors (ErrorID (..), ToServerError (..))
-import Servant (err500)
 import U.Codebase.Sqlite.Branch.Full qualified as BranchFull
 import U.Codebase.Sqlite.Decl.Format qualified as DeclFormat
 import U.Codebase.Sqlite.Decode qualified as SqliteDecoders
@@ -34,6 +35,7 @@ import U.Codebase.Sqlite.TempEntity (TempEntity)
 import U.Codebase.Sqlite.TempEntityType (TempEntityType)
 import U.Codebase.Sqlite.TempEntityType qualified as TempEntityType
 import U.Codebase.Sqlite.Term.Format qualified as TermFormat
+import U.Codebase.Sqlite.TypeAlias.Format qualified as TypeAliasFormat
 import U.Util.Serialization (Get, putBytes)
 
 data DecodeError = DecodeError
@@ -86,6 +88,9 @@ decodeEvalResult = getFromBytesOr "getEvalResult" SS.getSingleTerm
 decodeDecl :: ByteString -> Either DecodeError (DeclFormat.Decl Sqlite.Symbol)
 decodeDecl = getFromBytesOr "getDecl" SS.getDeclElement
 
+decodeTypeAlias :: ByteString -> Either DecodeError TypeAliasFormat.TypeAlias
+decodeTypeAlias = getFromBytesOr "getTypeAliasEntry" SS.getTypeAliasEntry
+
 -- | Encode a data or ability declaration to a bytestring.
 encodeDecl :: DeclFormat.Decl Sqlite.Symbol -> ByteString
 encodeDecl decl = putBytes SS.putDeclElement decl
@@ -108,6 +113,7 @@ decodeTypedTempEntity typeId blob = first convertDecodeError $
   case typeId of
     TempEntityType.TermComponentType -> Entity.TC <$> SqliteDecoders.decodeTempTermFormat blob
     TempEntityType.DeclComponentType -> Entity.DC <$> SqliteDecoders.decodeTempDeclFormat blob
+    TempEntityType.TypeAliasComponentType -> Entity.TA <$> SqliteDecoders.decodeTempTypeAliasFormat blob
     TempEntityType.NamespaceType -> Entity.N <$> SqliteDecoders.decodeTempNamespaceFormat blob
     TempEntityType.PatchType -> Entity.P <$> SqliteDecoders.decodeTempPatchFormat blob
     TempEntityType.CausalType -> Entity.C <$> SqliteDecoders.decodeTempCausalFormat blob

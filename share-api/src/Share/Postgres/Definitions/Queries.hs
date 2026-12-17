@@ -15,8 +15,10 @@ module Share.Postgres.Definitions.Queries
     typeTagsByReferencesOf,
     expectShareTermComponent,
     expectShareTypeComponentsOf,
+    expectShareTypeEntity,
     loadDeclKindsOf,
     loadDeclsByRefIdsOf,
+    loadTypeAliasesByRefIdsOf,
     expectDeclsByRefIdsOf,
     loadDeclByTypeComponentElementAndTypeIdsOf,
     expectTypeComponentElementsAndTypeIdsOf,
@@ -31,6 +33,7 @@ module Share.Postgres.Definitions.Queries
     ensureBytesIdsOf,
     expectTextsOf,
     saveTypeComponent,
+    saveTypeAliasComponent,
     termTransitiveDependenciesIds,
     termTransitiveDependencyRefs,
     componentSizeOf,
@@ -53,6 +56,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy.Char8 qualified as BL
 import Data.List.NonEmpty qualified as NE
 import Data.List.NonEmpty qualified as NonEmpty
+import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Vector qualified as Vector
 import Hasql.Decoders qualified as Decoders
@@ -65,6 +69,7 @@ import Share.Postgres.Definitions.Types
 import Share.Postgres.Definitions.Types qualified as DefnTypes
 import Share.Postgres.Hashes.Queries qualified as HashQ
 import Share.Postgres.IDs
+import Share.Postgres.Serialization qualified as Serialization
 import Share.Prelude
 import Share.Utils.Lens (asListOfDeduped)
 import Share.Utils.Logging qualified as Logging
@@ -81,13 +86,17 @@ import U.Codebase.Sqlite.Decl.Format qualified as DeclFormat
 import U.Codebase.Sqlite.HashHandle (HashHandle (..))
 import U.Codebase.Sqlite.LocalIds qualified as LocalIds
 import U.Codebase.Sqlite.Queries qualified as Util
+import U.Codebase.Sqlite.Serialization qualified as Serialization2
 import U.Codebase.Sqlite.Symbol (Symbol)
 import U.Codebase.Sqlite.TempEntity (TempEntity)
 import U.Codebase.Sqlite.Term.Format qualified as TermFormat
+import U.Codebase.Sqlite.TypeAlias.Format qualified as TypeAliasFormat
 import U.Codebase.Sqlite.V2.HashHandle (v2HashHandle)
 import U.Codebase.Term qualified as V2
 import U.Codebase.Type qualified as V2.Type
 import U.Codebase.Type qualified as V2Type
+import U.Codebase.TypeAlias qualified as TypeAlias
+import U.Util.Serialization (putBytes)
 import Unison.Builtin.Decls qualified as Decls
 import Unison.ConstructorReference qualified as V1Referent
 import Unison.ConstructorType qualified as CT
@@ -238,7 +247,7 @@ expectShareTermComponent (CodebaseEnv {codebaseOwner}) componentHashId = do
         -- Ensure we get at least one index, and that we have bytes saved for each part of the
         -- component.
         <&> checkElements
-      )
+    )
       `whenNothingM` do
         unrecoverableError $ InternalServerError "expected-term-component" (ExpectedTermComponentNotFound componentHashId)
   second (Hash32.fromHash . unComponentHash) . Share.TermComponent . toList <$> for componentElements \(termId, LocalTermBytes bytes) ->
@@ -248,6 +257,32 @@ expectShareTermComponent (CodebaseEnv {codebaseOwner}) componentHashId = do
     checkElements rows =
       sequenceAOf (traversed . _2) rows
         >>= NonEmpty.nonEmpty
+
+-- | Type-position entities include both declarations and aliases. Inspect the
+-- kind before selecting a wire format, and load bytes only for this owner.
+expectShareTypeEntity :: (QueryM m) => CodebaseEnv -> ComponentHashId -> m (Share.Entity Text Hash32 Hash32)
+expectShareTypeEntity codebase@CodebaseEnv {codebaseOwner} componentHashId = do
+  kind <-
+    queryExpect1Col @Text
+      [sql|
+    SELECT kind::text FROM types
+      WHERE component_hash_id = #{componentHashId} AND component_index = 0
+  |]
+  if kind == "alias"
+    then do
+      (typeId, LocalTypeBytes bytes) <-
+        queryExpect1Row @(TypeId, LocalTypeBytes)
+          [sql|
+        SELECT typ.id, bytes.bytes FROM types typ
+          JOIN sandboxed_types sandboxed ON sandboxed.type_id = typ.id
+          JOIN bytes ON bytes.id = sandboxed.bytes_id
+          WHERE typ.component_hash_id = #{componentHashId}
+            AND typ.component_index = 0 AND typ.kind = 'alias'
+            AND sandboxed.user_id = #{codebaseOwner}
+      |]
+      locals <- typeLocalReferencesOf id typeId
+      pure $ Share.TAC (Share.TypeAliasComponent ((Hash32.fromHash . unComponentHash) <$> locals) bytes)
+    else Share.DC <$> expectShareTypeComponentsOf codebase id componentHashId
 
 -- | Helper for loading type components efficiently for sync.
 expectShareTypeComponentsOf :: forall m s t. (QueryM m) => CodebaseEnv -> Traversal s t ComponentHashId (Share.DeclComponent Text Hash32) -> s -> m t
@@ -276,6 +311,7 @@ expectShareTypeComponentsOf CodebaseEnv {codebaseOwner} trav s = do
                     LEFT JOIN sandboxed_types sandboxed ON typ.id = sandboxed.type_id
                     LEFT JOIN bytes ON sandboxed.bytes_id = bytes.id
                   WHERE ch.component_hash_id = typ.component_hash_id
+                        AND typ.kind IN ('data', 'ability')
                         AND sandboxed.user_id = #{codebaseOwner}
               )
               FROM component_hashes ch
@@ -457,7 +493,7 @@ loadDeclKindsOf trav s =
           SELECT kind
             FROM ref_ids
               LEFT JOIN component_hashes ch ON ch.base32 = ref_ids.comp_hash
-              LEFT JOIN types typ ON typ.component_index = ref_ids.comp_index AND typ.component_hash_id = ch.id
+              LEFT JOIN types typ ON typ.component_index = ref_ids.comp_index AND typ.component_hash_id = ch.id AND typ.kind IN ('data', 'ability')
             ORDER BY ref_ids.ord
     |]
         <&> (fmap . fmap) declKindEnumToConstructorType
@@ -473,6 +509,31 @@ loadDeclsByRefIdsOf codebase trav s = do
         <&> (fmap . fmap) \(TypeComponentElement decl, Share.LocalIds {texts, hashes}) ->
           let localIds = LocalIds.LocalIds {textLookup = Vector.fromList texts, defnLookup = Vector.fromList hashes}
            in s2cDecl localIds decl
+
+-- | Resolve alias bodies using owner-scoped bytes and the same local tables
+-- used by declarations. Declaration loaders deliberately exclude these rows.
+loadTypeAliasesByRefIdsOf :: (QueryM m) => CodebaseEnv -> Traversal s t TypeReferenceId (Maybe (TypeAlias.TypeAlias Symbol)) -> s -> m t
+loadTypeAliasesByRefIdsOf CodebaseEnv {codebaseOwner} trav s =
+  s
+    & asListOf trav %%~ \refs -> do
+      let refsTable = ordered refs <&> \(ord, Reference.Id hash index) -> (ord, hash, pgComponentIndex index)
+      rows <-
+        queryListRows @(Maybe TypeId, Maybe LocalTypeBytes)
+          [sql|
+      WITH refs(ord, hash, component_index) AS (SELECT * FROM ^{toTable refsTable})
+      SELECT typ.id, bytes.bytes FROM refs
+        LEFT JOIN component_hashes ch ON ch.base32 = refs.hash
+        LEFT JOIN types typ ON typ.component_hash_id = ch.id AND typ.component_index = refs.component_index AND typ.kind = 'alias'
+        LEFT JOIN sandboxed_types sandboxed ON sandboxed.type_id = typ.id AND sandboxed.user_id = #{codebaseOwner}
+        LEFT JOIN bytes ON bytes.id = sandboxed.bytes_id
+        ORDER BY refs.ord
+    |]
+      let owned = rows <&> \(typeId, bytes) -> liftA2 (,) typeId bytes
+      resolved <- typeLocalReferencesOf (traversed . _Just . _1) owned
+      for resolved $ traverse \(Share.LocalIds {texts, hashes}, LocalTypeBytes bytes) -> do
+        alias <- either (unrecoverableError . InternalServerError "type-alias-format-invalid") pure (Serialization.decodeTypeAlias bytes)
+        let localIds = LocalIds.LocalIds (Vector.fromList texts) (Vector.fromList hashes)
+        pure $ TypeAlias.TypeAliasR alias.paramNames (resolveTypeLocalIds localIds alias.body)
 
 loadDeclByTypeComponentElementAndTypeIdsOf :: (QueryA m) => Traversal s t (TypeComponentElement, TypeId) (V2.Decl Symbol) -> s -> m t
 loadDeclByTypeComponentElementAndTypeIdsOf trav s =
@@ -498,7 +559,7 @@ loadTypeComponentElementsAndTypeIdsOf (CodebaseEnv codebaseUser) trav s = do
           ) SELECT bytes.bytes, typ.id
               FROM ref_ids
                 LEFT JOIN component_hashes ch ON ref_ids.comp_hash = ch.base32
-                LEFT JOIN types typ ON (typ.component_index = ref_ids.comp_index AND typ.component_hash_id = ch.id)
+                LEFT JOIN types typ ON (typ.component_index = ref_ids.comp_index AND typ.component_hash_id = ch.id AND typ.kind IN ('data', 'ability'))
                 LEFT JOIN sandboxed_types sandboxed ON (typ.id = sandboxed.type_id AND sandboxed.user_id = #{codebaseUser})
                 LEFT JOIN bytes ON sandboxed.bytes_id = bytes.id
               ORDER BY ref_ids.ord ASC
@@ -1002,6 +1063,75 @@ saveEncodedTermComponent codebase@(CodebaseEnv {codebaseOwner}) componentHash ma
         |]
       pure termIds
 
+-- | Aliases occupy a single type position. Reuse type ownership and local
+-- reference tables so dependency walks and codebase imports remain complete.
+-- The caller has decoded and validated the alias entry before saving it.
+saveTypeAliasComponent :: (QueryM m) => CodebaseEnv -> ComponentHash -> PgLocalIds -> TypeAliasFormat.TypeAlias -> m ()
+saveTypeAliasComponent codebase@CodebaseEnv {codebaseOwner} componentHash localIds alias = do
+  let (LocalIds.LocalIds {textLookup, defnLookup}, normalized) = canonicalAliasLocals localIds alias
+      bytes = putBytes Serialization2.putTypeAliasEntry normalized
+  componentHashId <- HashQ.ensureComponentHashIdsOf id componentHash
+  existing <-
+    queryListCol @TypeId
+      [sql|
+    SELECT id FROM types WHERE component_hash_id = #{componentHashId}
+      AND component_index = 0 AND kind = 'alias'
+  |]
+  typeId <- case existing of
+    [typeId] -> pure typeId
+    [] -> do
+      typeId <-
+        queryExpect1Col @TypeId
+          [sql|
+        INSERT INTO types (component_hash_id, component_index, kind, modifier)
+          VALUES (#{componentHashId}, 0, 'alias', 'structural')
+          RETURNING id
+      |]
+      let textMappings = Vector.toList textLookup & imap (\i textId -> (fromIntegral @Int @Int32 i, textId))
+          componentMappings = Vector.toList defnLookup & imap (\i ref -> (fromIntegral @Int @Int32 i, ref))
+      whenNonEmpty textMappings $
+        execute_
+          [sql|
+        WITH mappings(local_index, text_id) AS (SELECT * FROM ^{toTable textMappings})
+        INSERT INTO type_local_text_references(type_id, local_index, text_id)
+          SELECT #{typeId}, local_index, text_id FROM mappings
+      |]
+      whenNonEmpty componentMappings $
+        execute_
+          [sql|
+        WITH mappings(local_index, component_hash_id) AS (SELECT * FROM ^{toTable componentMappings})
+        INSERT INTO type_local_component_references(type_id, local_index, component_hash_id)
+          SELECT #{typeId}, local_index, component_hash_id FROM mappings
+      |]
+      execute_ [sql| SELECT update_component_depth(#{componentHashId}) |]
+      pure typeId
+    _ -> unrecoverableError $ InternalServerError "expected-type-component" (ExpectedTypeComponentNotFound componentHashId)
+  bytesId <- ensureBytesIdsOf id bytes
+  execute_
+    [sql|
+    INSERT INTO sandboxed_types(user_id, type_id, bytes_id)
+      VALUES (#{codebaseOwner}, #{typeId}, #{bytesId})
+  |]
+  entity <- SyncCommon.entityToTempEntity id <$> expectShareTypeEntity codebase componentHashId
+  saveSerializedComponent codebase componentHashId (SyncV2.serialiseCBORBytes entity)
+
+-- Local tables are shared by hash, while body bytes belong to each owner.
+-- Canonicalize both before storing so equivalent uploads with reordered or
+-- unused local entries cannot attach incompatible bytes to a shared table.
+canonicalAliasLocals :: PgLocalIds -> TypeAliasFormat.TypeAlias -> (PgLocalIds, TypeAliasFormat.TypeAlias)
+canonicalAliasLocals LocalIds.LocalIds {textLookup, defnLookup} alias =
+  let resolved = TypeAlias.rmap (bimap textAt hashAt) alias
+      dependencies = Set.toList (TypeAlias.dependencies resolved)
+      texts = Set.toAscList (Set.fromList [t | V2.ReferenceBuiltin t <- dependencies])
+      hashes = Set.toAscList (Set.fromList [h | V2.ReferenceDerived (V2.Id h _) <- dependencies])
+      textIds = Map.fromList (zip texts [0 ..])
+      hashIds = Map.fromList (zip hashes [0 ..])
+      normalized = TypeAlias.rmap (bimap (textIds Map.!) (hashIds Map.!)) resolved
+   in (LocalIds.LocalIds (Vector.fromList texts) (Vector.fromList hashes), normalized)
+  where
+    textAt (LocalIds.LocalTextId index) = textLookup Vector.! fromIntegral index
+    hashAt (LocalIds.LocalDefnId index) = defnLookup Vector.! fromIntegral index
+
 saveTypeComponent :: forall m. (QueryM m) => CodebaseEnv -> ComponentHash -> Maybe TempEntity -> [(PgLocalIds, DeclFormat.Decl Symbol)] -> m ()
 saveTypeComponent (codebase@CodebaseEnv {codebaseOwner}) componentHash maySerialized elements = do
   componentHashId <- HashQ.ensureComponentHashIdsOf id componentHash
@@ -1074,7 +1204,7 @@ saveTypeComponent (codebase@CodebaseEnv {codebaseOwner}) componentHash maySerial
       constructorsTableWithIds <-
         ( HashQ.ensureComponentHashIdsOf (traversed . _4 . _Just) constructorsTable
             >>= ensureTextIdsOf (traversed . _3 . _Just)
-          )
+        )
 
       whenNonEmpty constructorsTableWithIds $
         execute_
@@ -1276,7 +1406,7 @@ typeTagsByReferencesOf trav s = do
                 SELECT t.ord, component_hashes.id, t.component_index
                   FROM ^{toTable refsTable} AS t(ord, component_hash, component_index)
                   JOIN component_hashes ON t.component_hash = component_hashes.base32
-              ) SELECT type.kind
+              ) SELECT CASE WHEN type.kind = 'alias' THEN 'data'::decl_kind ELSE type.kind END
                   FROM refs_table
                     JOIN types type ON refs_table.component_hash_id = type.component_hash_id AND refs_table.component_index = type.component_index
                     ORDER BY refs_table.ord ASC

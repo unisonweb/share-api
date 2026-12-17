@@ -60,8 +60,6 @@ import Share.Postgres.NamesPerspective.Ops qualified as NPOps
 import Share.Prelude
 import Unison.Codebase.Path (Path)
 import Unison.Codebase.Path qualified as Path
-import Unison.Codebase.SqliteCodebase.Conversions qualified as Cv
-import Unison.DataDeclaration (Decl)
 import Unison.DeclCoherencyCheck (asOneRandomIncoherentDeclReason, checkAllDeclCoherency, lenientCheckDeclCoherency)
 import Unison.LabeledDependency (LabeledDependency)
 import Unison.Merge qualified as Merge
@@ -70,6 +68,7 @@ import Unison.Merge.Synhashed (Synhashed)
 import Unison.Merge.ThreeWay qualified as ThreeWay
 import Unison.Merge.TwoOrThreeWay qualified as TwoOrThreeWay
 import Unison.Merge.TwoWay qualified as TwoWay
+import Unison.Merge.TypeDefinition qualified as TD
 import Unison.Merge.Updated qualified as Updated
 import Unison.Name (Name)
 import Unison.Name qualified as Name
@@ -279,7 +278,7 @@ computeThreeWayNamespaceDiff codebaseEnvs2 aliceCodeCache bobCodeCache branchHas
           e
           ( Defns
               (Map TermReferenceId (Term Symbol Ann, Type Symbol Ann))
-              (Map TypeReferenceId (Decl Symbol Ann))
+              (Map TypeReferenceId (TD.TypeDefinition Symbol Ann))
           )
       hydrate Merge.ThreeWay {lca = lcaDefns, alice = aliceDefns, bob = bobDefns} = do
         -- We assume LCA and Alice come from the same codebase, so hydrate them together.
@@ -325,7 +324,7 @@ hydrateDefns ::
     e
     ( Defns
         (Map TermReferenceId (Term Symbol Ann, Type Symbol Ann))
-        (Map TypeReferenceId (Decl Symbol Ann))
+        (Map TypeReferenceId (TD.TypeDefinition Symbol Ann))
     )
 hydrateDefns description codebase codeCache Defns {terms, types}
   | Set.null terms && Set.null types = pure (Defns Map.empty Map.empty)
@@ -343,7 +342,7 @@ hydrateDefns description codebase codeCache Defns {terms, types}
             then pure Map.empty
             else do
               hydratedTypes <- Map.fromList <$> hydrateTypesOf codebase traversed (Set.toList types)
-              CodeCache.cacheDecls codeCache hydratedTypes
+              CodeCache.cacheDecls codeCache (Map.mapMaybe (\case TD.Declaration decl -> Just decl; TD.Alias _ -> Nothing) hydratedTypes)
               pure hydratedTypes
         pure Defns {terms = hydratedTerms, types = hydratedTypes}
 
@@ -361,16 +360,15 @@ hydrateTermsOf codebase trav =
 
 hydrateTypesOf ::
   Codebase.CodebaseEnv ->
-  Traversal s t TypeReferenceId (TypeReferenceId, Decl Symbol Ann) ->
+  Traversal s t TypeReferenceId (TypeReferenceId, TD.TypeDefinition Symbol Ann) ->
   s ->
   PG.Transaction e t
 hydrateTypesOf codebase trav =
   asListOf trav %%~ \typeReferenceIds -> do
-    typeIdsWithComponents <- zip typeReferenceIds <$> DefnsQ.expectTypeComponentElementsAndTypeIdsOf codebase traversed typeReferenceIds
-    DefnsQ.loadDeclByTypeComponentElementAndTypeIdsOf (traversed . _2) typeIdsWithComponents
-      <&> fmap \(refId, v2Decl) ->
-        let v1Decl = Cv.decl2to1 (Reference.idToHash refId) v2Decl
-         in (refId, v1Decl)
+    definitions <- Codebase.loadV1TypeDefinitionsByRefIdsOf codebase traversed typeReferenceIds
+    for (zip typeReferenceIds definitions) \case
+      (ref, Just definition) -> pure (ref, definition)
+      (ref, Nothing) -> PG.unrecoverableError (Codebase.MissingDecl ref)
 
 -- Boilerplate conversion: make a "DefinitionDiffs" from the info in a "Mergeblob1".
 --

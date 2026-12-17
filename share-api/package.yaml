@@ -211,3 +211,13 @@ executables:
     - '"-with-rtsopts=-N -A32m -qn2 -T"'
     dependencies:
     - share-api
+
+# Requires a disposable PostgreSQL database with sql/*.sql applied and Redis.
+tests:
+  type-alias-integration:
+    main: TypeAliases.hs
+    source-dirs: tests
+    ghc-options:
+    - -threaded
+    dependencies:
+    - share-api
