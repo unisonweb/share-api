@@ -241,6 +241,12 @@ jobs:
           name: share-task-runner-exe
           path: ./docker/tmp/
 
+      # The runner image's docker is logged in to Docker Hub with credentials Docker Hub
+      # now rejects, which fails every pull from it (buildkit, base images). Pull
+      # anonymously instead.
+      - name: Log out of Docker Hub
+        run: docker logout || true
+
       # Configure Docker's builder,
       # This seems necessary to support docker cache layers.
       - name: Setup Docker buildx
@@ -323,6 +329,12 @@ jobs:
           name: share-api-exe
           path: ./docker/tmp/
 
+      # The runner image's docker is logged in to Docker Hub with credentials Docker Hub
+      # now rejects, which fails every pull from it (buildkit, base images). Pull
+      # anonymously instead.
+      - name: Log out of Docker Hub
+        run: docker logout || true
+
       # Configure Docker's builder,
       # This seems necessary to support docker cache layers.
       - name: Setup Docker buildx
@@ -400,6 +412,12 @@ jobs:
         with:
           # Don't need unison submodules for transcript tests
           submodules: false
+
+      # The runner image's docker is logged in to Docker Hub with credentials Docker Hub
+      # now rejects, which fails every pull from it (buildkit, base images). Pull
+      # anonymously instead.
+      - name: Log out of Docker Hub
+        run: docker logout || true
 
       # Configure Docker's builder,
       # This seems necessary to support docker cache layers.
