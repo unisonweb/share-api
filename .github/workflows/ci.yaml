@@ -20,8 +20,12 @@ on:
 env:
   ormolu_version: 0.5.2.0
   is_published_build: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging') }}
-  exe_cache_prefix: share-ci-exe
-  share_local_bin: share-api
+  stack_version: 2.15.5
+  # Every build, PR or deploy, is optimized: the PR's docker image is the one the
+  # transcript tests run against, and one set of flags lets PRs reuse main's caches.
+  stack_build_flags: --ghc-options -O2
+  # Where `stack build --copy-bins` puts the executables.
+  share_local_bin: share-exes
 
 
 jobs:
@@ -65,24 +69,134 @@ jobs:
         with:
           submodules: true
 
-      - name: restore stack caches
-        id: restore-stack-caches
-        uses: unisonweb/actions/stack/cache/restore@main
+      # Caching, from coarsest to finest:
+      #
+      #   1. share-exes: the built executables, keyed on the exact contents of every
+      #      stack package, stack.yaml, stack.yaml.lock and the build flags. On a hit
+      #      (e.g. a change touching only transcripts, docs, docker or CI) we skip stack
+      #      entirely.
+      #   2. ~/.stack: GHC and the Haskell dependencies (snapshot + extra-deps), keyed on
+      #      stack.yaml, stack.yaml.lock and every package.yaml/.cabal file. Only rebuilt
+      #      when dependencies change.
+      #   3. **/.stack-work: the build of our local packages, including the ~35 packages
+      #      from the unison submodule. The restore keys prefer a cache built at the same
+      #      unison commit, so the unison packages aren't rebuilt unless the submodule
+      #      moved; only the share packages that changed are recompiled.
+      #
+      # Caches saved on main are readable by every branch, and caches saved on a branch
+      # are readable by later runs on that branch.
+      - name: compute cache keys
+        id: keys
+        run: |
+          set -euo pipefail
+          resolver=$(awk '/^resolver:/ {print $2}' stack.yaml)
+
+          # Everything that determines which dependencies get built.
+          deps=$( {
+            echo "stack ${{ env.stack_version }}"
+            git ls-files -s --recurse-submodules -- stack.yaml stack.yaml.lock ':(glob)**/package.yaml' ':(glob)**/*.cabal'
+          } | sha256sum | cut -c1-16)
+
+          unison=$(git rev-parse HEAD:unison)
+
+          # Git's tree hash for a directory (or commit hash, for the unison submodule)
+          # changes exactly when something under it does, so this covers every source
+          # and embedded file of every package listed in stack.yaml.
+          package_dirs=$(sed -n '/^packages:/,/^[a-z-]*:/ s|^- *\([^/ ]*\).*|\1|p' stack.yaml | sort -u)
+          src=$( {
+            echo "deps $deps"
+            echo "flags ${{ env.stack_build_flags }}"
+            for d in $package_dirs; do echo "$d $(git rev-parse "HEAD:$d")"; done
+          } | sha256sum | cut -c1-16)
+
+          prefix="${{ runner.os }}-${{ runner.arch }}-$resolver"
+          {
+            echo "exes=share-exes-v1-$prefix-$src"
+            echo "stack-root=share-stack-root-v1-$prefix-$deps"
+            echo "stack-root-prefix=share-stack-root-v1-$prefix-"
+            echo "stack-work=share-stack-work-v1-$prefix-$deps-$unison-$src"
+            echo "stack-work-same-unison=share-stack-work-v1-$prefix-$deps-$unison-"
+            echo "stack-work-same-deps=share-stack-work-v1-$prefix-$deps-"
+            echo "stack-work-prefix=share-stack-work-v1-$prefix-"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: restore executables
+        id: restore-exes
+        uses: actions/cache/restore@v4
         with:
-          cache-prefix: ${{env.exe_cache_prefix}}
+          path: ${{ env.share_local_bin }}
+          key: ${{ steps.keys.outputs.exes }}
+
+      - name: restore ~/.stack
+        id: restore-stack-root
+        if: steps.restore-exes.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.stack
+          key: ${{ steps.keys.outputs.stack-root }}
+          restore-keys: ${{ steps.keys.outputs.stack-root-prefix }}
+
+      - name: restore .stack-work
+        id: restore-stack-work
+        if: steps.restore-exes.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: "**/.stack-work"
+          key: ${{ steps.keys.outputs.stack-work }}
+          restore-keys: |
+            ${{ steps.keys.outputs.stack-work-same-unison }}
+            ${{ steps.keys.outputs.stack-work-same-deps }}
+            ${{ steps.keys.outputs.stack-work-prefix }}
 
       - name: install stack
+        if: steps.restore-exes.outputs.cache-hit != 'true'
         uses: unisonweb/actions/stack/install@main
         with:
-          stack-version: 2.15.5
+          stack-version: ${{ env.stack_version }}
+
+      - name: build dependencies
+        id: build-deps
+        if: steps.restore-exes.outputs.cache-hit != 'true'
+        run: stack build --only-dependencies ${{ env.stack_build_flags }}
+
+      # Saved as soon as dependencies are built, so a failing build of our own code
+      # still leaves the dependencies cached.
+      - name: save ~/.stack
+        if: |
+          steps.build-deps.outcome == 'success'
+            && steps.restore-stack-root.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.stack
+          key: ${{ steps.keys.outputs.stack-root }}
 
       - name: build
+        id: build
+        if: steps.restore-exes.outputs.cache-hit != 'true'
         run: |
-          set -e
           stack build \
-            --local-bin-path ${{env.share_local_bin}} \
-            --copy-bins \
-            ${{ (env.is_published_build && '--ghc-options -O2') || '--fast' }}
+            ${{ env.stack_build_flags }} \
+            --local-bin-path ${{ env.share_local_bin }} \
+            --copy-bins
+
+      # Saved even if the build failed, so the packages that did compile (in particular
+      # the unison ones) aren't compiled again on the next push.
+      - name: save .stack-work
+        if: |
+          !cancelled()
+            && steps.build-deps.outcome == 'success'
+            && steps.restore-stack-work.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: "**/.stack-work"
+          key: ${{ steps.keys.outputs.stack-work }}
+
+      - name: save executables
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.share_local_bin }}
+          key: ${{ steps.keys.outputs.exes }}
 
       - name: Save exes for share-api docker build
         uses: actions/upload-artifact@v4
@@ -96,14 +210,6 @@ jobs:
         with:
           name: share-task-runner-exe
           path: ${{env.share_local_bin}}
-
-      - name: save stack caches
-        if: |
-          !cancelled()
-            && steps.restore-stack-caches.outputs.cache-hit != 'true'
-        uses: unisonweb/actions/stack/cache/save@main
-        with:
-          cache-prefix: ${{env.exe_cache_prefix}}
 
   # Separate jobs for the docker builds because they requires elevated github token permissions.
   share-task-runner-docker-build:
@@ -134,6 +240,12 @@ jobs:
         with:
           name: share-task-runner-exe
           path: ./docker/tmp/
+
+      # The runner image's docker is logged in to Docker Hub with credentials Docker Hub
+      # now rejects, which fails every pull from it (buildkit, base images). Pull
+      # anonymously instead.
+      - name: Log out of Docker Hub
+        run: docker logout || true
 
       # Configure Docker's builder,
       # This seems necessary to support docker cache layers.
@@ -217,6 +329,12 @@ jobs:
           name: share-api-exe
           path: ./docker/tmp/
 
+      # The runner image's docker is logged in to Docker Hub with credentials Docker Hub
+      # now rejects, which fails every pull from it (buildkit, base images). Pull
+      # anonymously instead.
+      - name: Log out of Docker Hub
+        run: docker logout || true
+
       # Configure Docker's builder,
       # This seems necessary to support docker cache layers.
       - name: Setup Docker buildx
@@ -294,6 +412,12 @@ jobs:
         with:
           # Don't need unison submodules for transcript tests
           submodules: false
+
+      # The runner image's docker is logged in to Docker Hub with credentials Docker Hub
+      # now rejects, which fails every pull from it (buildkit, base images). Pull
+      # anonymously instead.
+      - name: Log out of Docker Hub
+        run: docker logout || true
 
       # Configure Docker's builder,
       # This seems necessary to support docker cache layers.
